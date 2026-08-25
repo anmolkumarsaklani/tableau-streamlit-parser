@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+      }
+      #root {
+        margin: 0;
+        padding: 0;
+      }
+    </style>
+    <script>
+      function sendToStreamlit(type, data) {
+        const message = Object.assign(
+          { isStreamlitMessage: true, type: type },
+          data || {}
+        );
+        window.parent.postMessage(message, "*");
+      }
+
+      function setFrameHeight(height) {
+        sendToStreamlit("streamlit:setFrameHeight", { height: height });
+      }
+
+      function setComponentValue(value) {
+        sendToStreamlit("streamlit:setComponentValue", {
+          value: JSON.stringify(value),
+          dataType: "json",
+        });
+      }
+
+      function applyDashboardHtml(html) {
+        const root = document.getElementById("root");
+        const parsed = new DOMParser().parseFromString(html || "", "text/html");
+
+        document.head.querySelectorAll("style[data-dashboard-canvas]").forEach(function (node) {
+          node.remove();
+        });
+        parsed.querySelectorAll("style").forEach(function (style) {
+          const clone = style.cloneNode(true);
+          clone.setAttribute("data-dashboard-canvas", "1");
+          document.head.appendChild(clone);
+        });
+
+        root.replaceChildren();
+        Array.from(parsed.body.childNodes).forEach(function (node) {
+          root.appendChild(document.importNode(node, true));
+        });
+      }
+
+      function onRender(event) {
+        const data = event.data;
+        if (!data || data.type !== "streamlit:render") {
+          return;
+        }
+        const args = data.args || {};
+        applyDashboardHtml(args.html || "");
+        const height = Number(args.height || document.body.scrollHeight || 100);
+        setFrameHeight(height);
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        const root = document.getElementById("root");
+        root.addEventListener("click", function (event) {
+          const target = event.target.closest("[data-nav-dashboard]");
+          if (!target) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          setComponentValue({
+            dashboard: target.getAttribute("data-nav-dashboard"),
+            ts: Date.now(),
+          });
+        });
+
+        window.addEventListener("message", onRender);
+        sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+        setFrameHeight(100);
+      });
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
