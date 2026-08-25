@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tableau to Streamlit Studio</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=3" />
+  </head>
+  <body>
+    <div class="atmosphere" aria-hidden="true"></div>
+    <div class="app">
+      <header class="topbar glass">
+        <div class="brand">
+          <span class="mark"></span>
+          <div>
+            <h1>Tableau to Streamlit Studio</h1>
+            <p class="tagline">Convert Tableau workbooks into Streamlit code.</p>
+          </div>
+        </div>
+        <p class="file-chip" id="file-chip" hidden></p>
+      </header>
+
+      <section class="welcome" id="welcome">
+        <button type="button" class="begin-btn" id="begin-btn">Begin</button>
+      </section>
+
+      <section class="tips-hero" id="tips-hero" hidden>
+        <div class="tips-card glass">
+          <h2>Before you upload your Tableau workbook</h2>
+          <ul class="tips-list">
+            <li>📦 Use a .twbx file whenever possible. It packages the workbook components needed for smoother parsing.</li>
+            <li>🔗 Embedded data sources are preferred for better reliability.</li>
+            <li>❄️ The best-supported source types are live Snowflake connections and Hyper extracts published to Tableau Server.</li>
+            <li>🧠 Most calculations are supported, but complex logic should ideally be moved to Snowflake.</li>
+            <li>📥 You can download calculated fields and formulas by data source for debugging.</li>
+            <li>🚦 The app flags calculations as easy or hard to convert and may suggest moving heavy logic upstream.</li>
+            <li>✅ You may be asked to provide key dimensions for selected dashboard objects to validate output accuracy.</li>
+            <li>🧩 The app generates separate code for each worksheet, making debugging and updates easier.</li>
+            <li>🎨 It aims to preserve text, buttons, images, and navigation elements closely to the Tableau design.</li>
+            <li>🚀 The goal is to speed up migration and provide a strong starting point, while final customization remains with the respective teams.</li>
+          </ul>
+          <button type="button" class="next-btn" id="tips-continue">Continue to Pixel bounds</button>
+        </div>
+      </section>
+
+      <main class="workspace" id="workspace" hidden>
+        <section class="cal-card glass" id="stage">
+          <header class="cal-head">
+            <div>
+              <p class="eyebrow">Pixel bounds</p>
+              <p class="hint">
+                This is required to cross-validate and adjust the rendered dashboard components.
+              </p>
+            </div>
+            <p class="progress" id="progress">0 / 0</p>
+          </header>
+
+          <div class="upload-panel" id="upload-panel">
+            <p class="lede">Upload a <code>.twb</code> or packed <code>.twbx</code> to begin calibration.</p>
+            <label class="dropzone" id="dropzone">
+              <input id="file-input" type="file" accept=".twb,.twbx,.xml" hidden />
+              <span class="drop-icon"></span>
+              <strong>Drop a file here</strong>
+              <span>or click to choose</span>
+            </label>
+            <p class="status-line" id="upload-status" hidden></p>
+          </div>
+
+          <ul class="completed-list" id="completed-list"></ul>
+          <div class="current-card" id="current-card" hidden>
+            <p class="prompt" id="bounds-prompt"></p>
+            <p class="worksheet" id="worksheet-name" hidden></p>
+            <h2 id="dashboard-name" hidden></h2>
+            <p class="eyebrow" id="current-kicker" hidden></p>
+            <div class="boxes" id="boxes">
+              <label class="box-field">
+                <span>X · left</span>
+                <input id="box-x" inputmode="decimal" autocomplete="off" tabindex="1" />
+              </label>
+              <label class="box-field">
+                <span>Y · top</span>
+                <input id="box-y" inputmode="decimal" autocomplete="off" tabindex="2" />
+              </label>
+              <label class="box-field">
+                <span>W · width</span>
+                <input id="box-w" inputmode="decimal" autocomplete="off" tabindex="3" />
+              </label>
+              <label class="box-field">
+                <span>H · height</span>
+                <input id="box-h" inputmode="decimal" autocomplete="off" tabindex="4" />
+              </label>
+              <button type="button" class="submit-square" id="submit-btn" hidden tabindex="5" aria-label="Submit dashboard">
+                ✓
+              </button>
+            </div>
+            <p class="xml-hint" id="xml-hint"></p>
+          </div>
+          <div class="launch-card" id="launch-card" hidden>
+            <span class="tick-lg">✓</span>
+            <h2>Calibration complete</h2>
+            <p>The Streamlit viewer is opening in a separate terminal.</p>
+            <a id="streamlit-link" href="http://localhost:8501" target="_blank" rel="noreferrer">Open viewer</a>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div class="veil" id="veil" hidden>
+      <div class="veil-card glass">
+        <div class="spinner"></div>
+        <p id="veil-text">Preparing workbook…</p>
+        <p class="veil-sub">This can take 10–20 seconds.</p>
+      </div>
+    </div>
+    <script src="{{ url_for('static', filename='app.js') }}?v=3"></script>
+  </body>
+</html>

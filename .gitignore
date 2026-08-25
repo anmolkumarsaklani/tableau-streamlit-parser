@@ -1,3 +1,9 @@
+# Project specific
+user_workbooks/
+app/__pycache__/
+.DS_Store
+.active_workbook.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
