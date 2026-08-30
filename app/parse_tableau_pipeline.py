@@ -5,6 +5,8 @@ Step 1  (1a_parse_db_components)      -> full dashboard component hierarchy from
 Step 2  (1b_parse_db_device_layout)   -> standard/device-layout-only hierarchy from step 1
 Step 3  (1a_parse_viewpoints_v1)      -> per-dashboard sheet/viewpoint definitions from XML
 Step 4  (1a_fetch_worksheets)         -> raw worksheets metadata blocks from XML
+Step 5  (1a_parse_datasets)         -> datasource inventory, calculations, Snowflake parquet extracts
+Step 6  (1a_parse_worksheets)       -> standardized worksheet JSON and tag presence CSV
 
 The pipeline joins steps 2 and 3 by dashboard name, calibrates XML bounds to actual pixels,
 and renders the result in a Streamlit layout viewer.
@@ -29,6 +31,7 @@ import re
 import shlex
 import subprocess
 import sys
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -45,17 +48,30 @@ from paths import (
     ensure_user_workbooks_dir,
     new_workbook_session_dir,
 )
+from status_log import log_status
 
 # Re-use tested logic from the standalone scripts.
 _db_components = import_module("1a_parse_db_components")
 _device_layout = import_module("1b_parse_db_device_layout")
 _viewpoints = import_module("1a_parse_viewpoints_v1")
 _worksheets = import_module("1a_fetch_worksheets")
+_parse_worksheet_json = import_module("1a_parse_worksheets")
+_parse_datasets = import_module("1a_parse_datasets")
 
 parse_tableau_dashboards = _db_components.parse_tableau_dashboards
 prune_standard_layout = _device_layout.prune_standard_layout
 extract_dashboard_windows = _viewpoints.extract_dashboard_windows
 extract_worksheets_content = _worksheets.extract_worksheets_content
+run_worksheet_parse = _parse_worksheet_json.run_worksheet_parse
+load_worksheet_summary = _parse_worksheet_json.load_worksheet_summary
+run_dataset_extraction = _parse_datasets.run_dataset_extraction
+load_datasource_catalog = _parse_datasets.load_datasource_catalog
+get_datasource_from_catalog = _parse_datasets.get_datasource_from_catalog
+resolve_column_alias = _parse_datasets.resolve_column_alias
+list_fields = _parse_datasets.list_fields
+list_calculations = _parse_datasets.list_calculations
+list_metrics = _parse_datasets.list_metrics
+list_dimensions = _parse_datasets.list_dimensions
 
 
 def index_device_layouts(dashboards_hierarchy: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -319,6 +335,547 @@ def save_workbook_name_catalog_csv(
                     "window_uuid": row.get("window_uuid") or "",
                 }
             )
+    return path
+
+
+LAYOUT_FLOW_TYPE = "layout-flow"
+
+
+def _is_layout_flow_zone(node: dict[str, Any]) -> bool:
+    if node.get("tag") != "zone":
+        return False
+    attrs = node.get("attributes") or {}
+    return attrs.get("type-v2") == LAYOUT_FLOW_TYPE
+
+
+def _layout_flow_zone_id(node: dict[str, Any]) -> str | None:
+    attrs = node.get("attributes") or {}
+    zone_id = attrs.get("id")
+    return str(zone_id) if zone_id is not None else None
+
+
+def _generate_layout_flow_container_uuid(
+    dashboard_name: str,
+    zone_id: str,
+    param: str,
+) -> str:
+    """Stable container UUID from dashboard name and layout-flow zone identity."""
+    seed = f"tableau-layout-flow:{dashboard_name}:{zone_id}:{param}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
+
+
+def extract_viewpoint_layout_flow_containers(
+    hierarchy: dict[str, Any],
+    viewpoint_names: set[str] | list[str],
+    *,
+    dashboard_name: str,
+) -> list[dict[str, Any]]:
+    """
+    Map each dashboard viewpoint to its nearest ``layout-flow`` ancestor.
+
+    Sheets sharing the same nearest layout-flow container receive the same
+    ``container_uuid``. ``container_type`` is the container's ``param`` value
+    (``vert`` = vertical stack, ``horz`` = horizontal stack).
+    """
+    known_viewpoints = set(viewpoint_names)
+    records: list[dict[str, Any]] = []
+    container_uuids: dict[tuple[str, str], str] = {}
+
+    def record_for_viewpoint(
+        vp_name: str,
+        nearest_layout_flow: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "sheet_name": vp_name,
+            "sheet_uuid": "",
+            "container_type": "",
+            "container_uuid": "",
+        }
+        if nearest_layout_flow is None:
+            return row
+
+        zone_id = _layout_flow_zone_id(nearest_layout_flow)
+        if zone_id is None:
+            return row
+
+        attrs = nearest_layout_flow.get("attributes") or {}
+        param = str(attrs.get("param") or "")
+        container_key = (zone_id, param)
+        if container_key not in container_uuids:
+            container_uuids[container_key] = _generate_layout_flow_container_uuid(
+                dashboard_name,
+                zone_id,
+                param,
+            )
+
+        row["container_type"] = param
+        row["container_uuid"] = container_uuids[container_key]
+        return row
+
+    def walk(node: dict[str, Any], zone_ancestors: list[dict[str, Any]]) -> None:
+        if not isinstance(node, dict):
+            return
+
+        if node.get("tag") == "zone":
+            attrs = node.get("attributes") or {}
+            vp_name = attrs.get("name")
+            if vp_name in known_viewpoints and _is_viewpoint_zone(node, vp_name):
+                layout_flow_ancestors = [
+                    ancestor for ancestor in zone_ancestors if _is_layout_flow_zone(ancestor)
+                ]
+                records.append(
+                    record_for_viewpoint(
+                        vp_name,
+                        layout_flow_ancestors[-1] if layout_flow_ancestors else None,
+                    )
+                )
+            zone_ancestors = zone_ancestors + [node]
+
+        for child in node.get("children") or []:
+            walk(child, zone_ancestors)
+
+    walk(hierarchy, [])
+    return records
+
+
+def extract_workbook_viewpoint_container_catalog(
+    combined_dashboards: list[dict[str, Any]] | None,
+    name_catalog: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Collect layout-flow container assignments for all dashboard viewpoints."""
+    worksheet_uuids = {
+        row["name"]: row.get("uuid") or ""
+        for row in name_catalog or []
+        if row.get("type") == "worksheet" and row.get("name")
+    }
+
+    catalog: list[dict[str, Any]] = []
+    for dashboard in combined_dashboards or []:
+        hierarchy = dashboard.get("device_layout", {}).get("hierarchy", {})
+        viewpoint_names = set(dashboard.get("viewpoints", {}).keys())
+        for row in extract_viewpoint_layout_flow_containers(
+            hierarchy,
+            viewpoint_names,
+            dashboard_name=dashboard["dashboard_name"],
+        ):
+            row["sheet_uuid"] = worksheet_uuids.get(row["sheet_name"], "")
+            catalog.append(row)
+    return catalog
+
+
+def save_viewpoint_container_catalog_csv(
+    records: list[dict[str, Any]],
+    path: str | Path,
+) -> Path:
+    """Write viewpoint-to-layout-flow-container assignments."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = ["sheet_name", "sheet_uuid", "container_type", "container_uuid"]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in records:
+            writer.writerow({field: row.get(field) or "" for field in fieldnames})
+    return path
+
+
+def index_viewpoint_containers_by_name(
+    container_catalog: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Index container catalog rows by sheet name (first match wins)."""
+    index: dict[str, dict[str, Any]] = {}
+    for row in container_catalog or []:
+        name = row.get("sheet_name")
+        if name and name not in index:
+            index[name] = row
+    return index
+
+
+def annotate_viewpoint_container_metadata(
+    components: list[dict[str, Any]] | None,
+    container_catalog: list[dict[str, Any]] | None,
+) -> None:
+    """Attach layout-flow container fields onto extracted viewpoint components."""
+    by_name = index_viewpoint_containers_by_name(container_catalog)
+    for component in components or []:
+        if component.get("component_type") != "viewpoint":
+            continue
+        row = by_name.get(component.get("name") or "")
+        if not row:
+            component["container_type"] = ""
+            component["container_uuid"] = ""
+            component["container_expand_axis"] = None
+            continue
+        container_type = row.get("container_type") or ""
+        component["container_type"] = container_type
+        component["container_uuid"] = row.get("container_uuid") or ""
+        if container_type == "vert":
+            component["container_expand_axis"] = "vertical"
+        elif container_type == "horz":
+            component["container_expand_axis"] = "horizontal"
+        else:
+            component["container_expand_axis"] = None
+
+
+_PARAM_REF_RE = re.compile(r"^\[Parameters\]\.\[(.+)\]$")
+PARAMETERS_DATASOURCE = "Parameters"
+
+
+def _parse_parameter_reference(param: str | None) -> str | None:
+    """Return column name like ``[Parameter 1]`` from ``[Parameters].[Parameter 1]``."""
+    if not param:
+        return None
+    match = _PARAM_REF_RE.match(str(param).strip())
+    if not match:
+        return None
+    return f"[{match.group(1)}]"
+
+
+def _parameter_record_from_column_hierarchy(column_node: dict[str, Any]) -> dict[str, Any]:
+    attrs = column_node.get("attributes") or {}
+    aliases: dict[str, str] = {}
+    members: list[dict[str, Any]] = []
+    range_info: dict[str, Any] = {}
+
+    for child in column_node.get("children") or []:
+        tag = child.get("tag")
+        if tag == "aliases":
+            for alias_node in child.get("children") or []:
+                if alias_node.get("tag") != "alias":
+                    continue
+                alias_attrs = alias_node.get("attributes") or {}
+                key = alias_attrs.get("key")
+                if key is not None:
+                    aliases[str(key)] = "" if alias_attrs.get("value") is None else str(alias_attrs["value"])
+        elif tag == "members":
+            for member_node in child.get("children") or []:
+                if member_node.get("tag") != "member":
+                    continue
+                member_attrs = member_node.get("attributes") or {}
+                members.append(
+                    {
+                        "value": member_attrs.get("value"),
+                        "alias": member_attrs.get("alias"),
+                    }
+                )
+        elif tag == "range":
+            range_info = dict(child.get("attributes") or {})
+
+    column_name = attrs.get("name")
+    column_name = str(column_name) if column_name is not None else ""
+    parameter_name = column_name.strip("[]") if column_name else ""
+
+    return {
+        "column_name": column_name,
+        "parameter_name": parameter_name,
+        "caption": attrs.get("caption") or attrs.get("alias"),
+        "alias": attrs.get("alias"),
+        "datatype": attrs.get("datatype"),
+        "param_domain_type": attrs.get("param-domain-type"),
+        "type": attrs.get("type"),
+        "role": attrs.get("role"),
+        "value": attrs.get("value"),
+        "aliases": aliases,
+        "members": members,
+        "range_min": range_info.get("min"),
+        "range_max": range_info.get("max"),
+        "range_granularity": range_info.get("granularity"),
+    }
+
+
+def _parameter_record_from_column_xml(column_elem: Any) -> dict[str, Any]:
+    attrs = dict(column_elem.attrib)
+    aliases: dict[str, str] = {}
+    members: list[dict[str, Any]] = []
+    range_info: dict[str, Any] = {}
+
+    for child in list(column_elem):
+        tag = _viewpoints.strip_ns(child.tag)
+        if tag == "aliases":
+            for alias_node in list(child):
+                if _viewpoints.strip_ns(alias_node.tag) != "alias":
+                    continue
+                alias_attrs = alias_node.attrib
+                key = alias_attrs.get("key")
+                if key is not None:
+                    aliases[str(key)] = "" if alias_attrs.get("value") is None else str(alias_attrs["value"])
+        elif tag == "members":
+            for member_node in list(child):
+                if _viewpoints.strip_ns(member_node.tag) != "member":
+                    continue
+                member_attrs = member_node.attrib
+                members.append(
+                    {
+                        "value": member_attrs.get("value"),
+                        "alias": member_attrs.get("alias"),
+                    }
+                )
+        elif tag == "range":
+            range_info = dict(child.attrib)
+
+    column_name = attrs.get("name", "")
+    column_name = str(column_name)
+    parameter_name = column_name.strip("[]") if column_name else ""
+
+    return {
+        "column_name": column_name,
+        "parameter_name": parameter_name,
+        "caption": attrs.get("caption") or attrs.get("alias"),
+        "alias": attrs.get("alias"),
+        "datatype": attrs.get("datatype"),
+        "param_domain_type": attrs.get("param-domain-type"),
+        "type": attrs.get("type"),
+        "role": attrs.get("role"),
+        "value": attrs.get("value"),
+        "aliases": aliases,
+        "members": members,
+        "range_min": range_info.get("min"),
+        "range_max": range_info.get("max"),
+        "range_granularity": range_info.get("granularity"),
+    }
+
+
+def extract_parameters_from_hierarchy(hierarchy: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read parameter column definitions from dashboard ``datasource-dependencies``."""
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def walk(node: dict[str, Any]) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("tag") == "datasource-dependencies":
+            attrs = node.get("attributes") or {}
+            if attrs.get("datasource") == PARAMETERS_DATASOURCE:
+                for child in node.get("children") or []:
+                    if child.get("tag") != "column":
+                        continue
+                    record = _parameter_record_from_column_hierarchy(child)
+                    key = record.get("column_name") or ""
+                    if key and key not in seen:
+                        seen.add(key)
+                        records.append(record)
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(hierarchy)
+    return records
+
+
+def extract_workbook_parameters_from_xml(xml_path: str | Path) -> list[dict[str, Any]]:
+    """Read all workbook-level Parameters datasource columns from the .twb/.xml file."""
+    root = _viewpoints.parse_xml_root(xml_path)
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for elem in root.iter():
+        if _viewpoints.strip_ns(elem.tag) != "datasource":
+            continue
+        if elem.attrib.get("name") != PARAMETERS_DATASOURCE:
+            continue
+        for child in list(elem):
+            if _viewpoints.strip_ns(child.tag) != "column":
+                continue
+            record = _parameter_record_from_column_xml(child)
+            key = record.get("column_name") or ""
+            if key and key not in seen:
+                seen.add(key)
+                records.append(record)
+    return records
+
+
+def merge_parameter_catalogs(*catalogs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Merge parameter records by ``column_name``; later catalogs override earlier ones."""
+    merged: dict[str, dict[str, Any]] = {}
+    for catalog in catalogs:
+        for row in catalog or []:
+            key = row.get("column_name") or ""
+            if not key:
+                continue
+            if key in merged:
+                merged[key] = {**merged[key], **row}
+            else:
+                merged[key] = dict(row)
+    return list(merged.values())
+
+
+def index_parameters_by_column(
+    parameter_catalog: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    return {
+        row["column_name"]: row
+        for row in parameter_catalog or []
+        if row.get("column_name")
+    }
+
+
+def infer_paramctrl_render_as(mode: str | None, parameter: dict[str, Any] | None) -> str:
+    domain = (parameter or {}).get("param_domain_type")
+    control_mode = str(mode or "").lower()
+    if control_mode == "slider" or domain == "range":
+        return "slider"
+    if domain == "list":
+        return "select"
+    if control_mode == "compact":
+        return "compact"
+    return "compact"
+
+
+def annotate_paramctrl_metadata(
+    components: list[dict[str, Any]] | None,
+    parameter_catalog: list[dict[str, Any]] | None,
+) -> None:
+    """Attach parameter definition metadata onto extracted paramctrl components."""
+    by_column = index_parameters_by_column(parameter_catalog)
+    for component in components or []:
+        if component.get("component_type") != "paramctrl":
+            continue
+        parameter = by_column.get(component.get("column_name") or "")
+        if not parameter:
+            component["param_domain_type"] = None
+            component["render_as"] = infer_paramctrl_render_as(component.get("mode"), None)
+            continue
+
+        component["parameter"] = parameter
+        component["param_domain_type"] = parameter.get("param_domain_type")
+        component["datatype"] = parameter.get("datatype")
+        component["caption"] = parameter.get("caption")
+        component["display_alias"] = parameter.get("alias")
+        component["aliases"] = parameter.get("aliases") or {}
+        component["members"] = parameter.get("members") or []
+        component["range_min"] = parameter.get("range_min")
+        component["range_max"] = parameter.get("range_max")
+        component["range_granularity"] = parameter.get("range_granularity")
+        component["current_value"] = parameter.get("value")
+        component["render_as"] = infer_paramctrl_render_as(component.get("mode"), parameter)
+        if not component.get("name"):
+            component["name"] = parameter.get("caption") or parameter.get("parameter_name")
+
+
+def extract_workbook_parameter_controls(
+    combined_dashboards: list[dict[str, Any]] | None,
+    parameter_catalog: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Collect all paramctrl zone placements across dashboards."""
+    rows: list[dict[str, Any]] = []
+
+    for dashboard in combined_dashboards or []:
+        hierarchy = dashboard.get("device_layout", {}).get("hierarchy", {})
+        dashboard_name = dashboard.get("dashboard_name") or ""
+        merged_parameters = merge_parameter_catalogs(
+            parameter_catalog,
+            extract_parameters_from_hierarchy(hierarchy),
+        )
+        by_column = index_parameters_by_column(merged_parameters)
+
+        def walk(node: dict[str, Any]) -> None:
+            if not isinstance(node, dict):
+                return
+            if node.get("tag") == "zone":
+                attrs = node.get("attributes") or {}
+                if attrs.get("type-v2") == "paramctrl" and _has_layout_bounds(attrs):
+                    param = attrs.get("param")
+                    column_name = _parse_parameter_reference(None if param is None else str(param))
+                    parameter = by_column.get(column_name or "", {})
+                    rows.append(
+                        {
+                            "dashboard_name": dashboard_name,
+                            "param": "" if param is None else str(param),
+                            "column_name": column_name or "",
+                            "parameter_name": parameter.get("parameter_name") or "",
+                            "caption": parameter.get("caption") or "",
+                            "mode": attrs.get("mode") or "",
+                            "param_domain_type": parameter.get("param_domain_type") or "",
+                            "render_as": infer_paramctrl_render_as(
+                                None if attrs.get("mode") is None else str(attrs.get("mode")),
+                                parameter,
+                            ),
+                            "xml_x": attrs.get("x") or "",
+                            "xml_y": attrs.get("y") or "",
+                            "xml_w": attrs.get("w") or "",
+                            "xml_h": attrs.get("h") or "",
+                            "zone_id": attrs.get("id") or "",
+                            "hide_readout": attrs.get("hide-readout") or "",
+                            "custom_title": attrs.get("custom-title") or "",
+                        }
+                    )
+            for child in node.get("children") or []:
+                walk(child)
+
+        walk(hierarchy)
+    return rows
+
+
+def save_workbook_parameters_csv(
+    records: list[dict[str, Any]],
+    path: str | Path,
+) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "column_name",
+        "parameter_name",
+        "caption",
+        "alias",
+        "datatype",
+        "param_domain_type",
+        "value",
+        "range_min",
+        "range_max",
+        "range_granularity",
+        "aliases_json",
+        "members_json",
+    ]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in records:
+            writer.writerow(
+                {
+                    "column_name": row.get("column_name") or "",
+                    "parameter_name": row.get("parameter_name") or "",
+                    "caption": row.get("caption") or "",
+                    "alias": row.get("alias") or "",
+                    "datatype": row.get("datatype") or "",
+                    "param_domain_type": row.get("param_domain_type") or "",
+                    "value": row.get("value") or "",
+                    "range_min": row.get("range_min") or "",
+                    "range_max": row.get("range_max") or "",
+                    "range_granularity": row.get("range_granularity") or "",
+                    "aliases_json": json.dumps(row.get("aliases") or {}, ensure_ascii=False),
+                    "members_json": json.dumps(row.get("members") or [], ensure_ascii=False),
+                }
+            )
+    return path
+
+
+def save_parameter_controls_csv(
+    records: list[dict[str, Any]],
+    path: str | Path,
+) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "dashboard_name",
+        "param",
+        "column_name",
+        "parameter_name",
+        "caption",
+        "mode",
+        "param_domain_type",
+        "render_as",
+        "xml_x",
+        "xml_y",
+        "xml_w",
+        "xml_h",
+        "zone_id",
+        "hide_readout",
+        "custom_title",
+    ]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in records:
+            writer.writerow({field: row.get(field) or "" for field in fieldnames})
     return path
 
 
@@ -1077,6 +1634,11 @@ def _try_extract_formatted_text_component(
     if node.get("tag") != "formatted-text":
         return None
 
+    if isinstance(parent, dict) and parent.get("tag") == "zone":
+        parent_attrs = parent.get("attributes") or {}
+        if parent_attrs.get("type-v2") == "paramctrl":
+            return None
+
     bounds = _parent_zone_bounds(parent)
     if not bounds:
         return None
@@ -1187,6 +1749,55 @@ def _try_extract_button_component(
     }
 
 
+def _extract_paramctrl_title(node: dict[str, Any]) -> tuple[str | None, str | None]:
+    for child in node.get("children") or []:
+        if child.get("tag") != "formatted-text":
+            continue
+        text_attrs = _extract_formatted_text_attributes(child)
+        text = text_attrs.get("text") or text_attrs.get("name")
+        align = text_attrs.get("text_align") or text_attrs.get("fontalignment")
+        if align is not None:
+            align = str(align)
+        return text, align
+    return None, None
+
+
+def _try_extract_paramctrl_component(
+    node: dict[str, Any],
+    parent: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    del parent
+    if node.get("tag") != "zone":
+        return None
+
+    attrs = node.get("attributes") or {}
+    if attrs.get("type-v2") != "paramctrl":
+        return None
+    if not _has_layout_bounds(attrs):
+        return None
+
+    param = attrs.get("param")
+    column_name = _parse_parameter_reference(None if param is None else str(param))
+    mode = str(attrs.get("mode") or "")
+    title_text, title_align = _extract_paramctrl_title(node)
+    fallback_name = column_name.strip("[]") if column_name else (str(param) if param else "paramctrl")
+
+    return {
+        "component_type": "paramctrl",
+        "name": title_text or fallback_name,
+        "found": True,
+        "xml": _extract_zone_bounds(attrs),
+        "param": None if param is None else str(param),
+        "column_name": column_name,
+        "mode": mode,
+        "hide_readout": attrs.get("hide-readout") == "true",
+        "custom_title": attrs.get("custom-title") == "true",
+        "title_text": title_text,
+        "title_align": title_align,
+        "zone_id": attrs.get("id"),
+    }
+
+
 def _dashboard_component_extractors(
     known_viewpoints: set[str],
 ) -> tuple[Callable[..., dict[str, Any] | None], ...]:
@@ -1198,6 +1809,7 @@ def _dashboard_component_extractors(
     """
     return (
         lambda node, parent: _try_extract_viewpoint_component(node, parent, known_viewpoints),
+        _try_extract_paramctrl_component,
         _try_extract_formatted_text_component,
         _try_extract_bitmap_component,
         _try_extract_button_component,
@@ -1212,7 +1824,7 @@ def extract_ordered_dashboard_components(
     Walk the dashboard hierarchy in source JSON/XML document order and collect
     renderable components as they appear.
 
-    Component types currently extracted: viewpoint, formatted-text, bitmap, button.
+    Component types currently extracted: viewpoint, paramctrl, formatted-text, bitmap, button.
     New types are picked up in the same walk; they are never grouped or reordered
     by type after collection.
     """
@@ -1321,13 +1933,29 @@ def extract_viewpoint_layout(hierarchy: dict[str, Any], viewpoint_name: str) -> 
     return find_zones_by_name(hierarchy, viewpoint_name)
 
 
-def build_dashboard_layout_tree(combined_dashboard: dict[str, Any]) -> dict[str, Any]:
+def build_dashboard_layout_tree(
+    combined_dashboard: dict[str, Any],
+    *,
+    container_catalog: list[dict[str, Any]] | None = None,
+    parameter_catalog: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """
     Build a layout record with document-ordered dashboard components.
     """
     hierarchy = combined_dashboard.get("device_layout", {}).get("hierarchy", {})
     viewpoint_names = list(combined_dashboard.get("viewpoints", {}).keys())
     components = extract_ordered_dashboard_components(hierarchy, viewpoint_names)
+    if container_catalog is None:
+        container_catalog = extract_viewpoint_layout_flow_containers(
+            hierarchy,
+            set(viewpoint_names),
+            dashboard_name=combined_dashboard["dashboard_name"],
+        )
+    annotate_viewpoint_container_metadata(components, container_catalog)
+
+    dashboard_parameters = extract_parameters_from_hierarchy(hierarchy)
+    merged_parameters = merge_parameter_catalogs(parameter_catalog, dashboard_parameters)
+    annotate_paramctrl_metadata(components, merged_parameters)
 
     viewpoints_tree = []
     for component in components:
@@ -1358,6 +1986,7 @@ def build_dashboard_layout_tree(combined_dashboard: dict[str, Any]) -> dict[str,
         "size": extract_dashboard_size(hierarchy),
         "components": components,
         "viewpoints": viewpoints_tree,
+        "parameters": merged_parameters,
     }
 
 
@@ -1407,6 +2036,26 @@ def _calibrate_xml_bounds(
         "actual_w": int(round(_to_number(xml_bounds["w"]) * factor_x)),
         "actual_h": int(round(_to_number(xml_bounds["h"]) * factor_y)),
     }
+
+
+def validate_component_calibration(
+    component: dict[str, Any],
+    factor_x: float,
+    factor_y: float,
+) -> list[str]:
+    """Return human-readable mismatches when actual bounds diverge from scale factors."""
+    xml_bounds = component.get("xml") or {}
+    if not xml_bounds or component.get("actual_x") is None:
+        return []
+
+    expected = _calibrate_xml_bounds(xml_bounds, factor_x, factor_y)
+    issues: list[str] = []
+    for key in ("actual_x", "actual_y", "actual_w", "actual_h"):
+        actual = component.get(key)
+        exp = expected[key]
+        if actual != exp:
+            issues.append(f"{key}: stored={actual} expected={exp}")
+    return issues
 
 
 def _primary_placement(viewpoint: dict[str, Any]) -> dict[str, Any]:
@@ -1629,18 +2278,26 @@ def build_calibrated_layouts(
     combined_dashboards: list[dict[str, Any]],
     calibrations_by_dashboard: dict[str, dict[str, Any]],
     name_catalog: list[dict[str, Any]] | None = None,
+    parameter_catalog: list[dict[str, Any]] | None = None,
+    xml_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     dashboard_names = {item["dashboard_name"] for item in combined_dashboards}
+    if parameter_catalog is None and xml_path is not None:
+        parameter_catalog = extract_workbook_parameters_from_xml(xml_path)
     calibrated = []
     for dashboard in combined_dashboards:
         dash_name = dashboard["dashboard_name"]
         if dash_name not in calibrations_by_dashboard:
             raise KeyError(f"missing calibration for dashboard {dash_name!r}")
 
-        layout_tree = build_dashboard_layout_tree(dashboard)
+        layout_tree = build_dashboard_layout_tree(
+            dashboard,
+            parameter_catalog=parameter_catalog,
+        )
         calibrated_dashboard = apply_pixel_calibration(
             layout_tree, calibrations_by_dashboard[dash_name]
         )
+        calibrated_dashboard["parameters"] = layout_tree.get("parameters") or []
         if name_catalog:
             annotate_button_navigation(
                 calibrated_dashboard.get("components") or [],
@@ -1743,6 +2400,8 @@ def run_calibration_flow(
     save_to: str | Path | None = None,
     interactive: bool = True,
     name_catalog: list[dict[str, Any]] | None = None,
+    parameter_catalog: list[dict[str, Any]] | None = None,
+    xml_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """
     Collect one reference sheet's actual bounds per dashboard and compute pixel layouts.
@@ -1770,6 +2429,8 @@ def run_calibration_flow(
         combined_dashboards,
         calibrations_by_dashboard,
         name_catalog=name_catalog,
+        parameter_catalog=parameter_catalog,
+        xml_path=xml_path,
     )
     return calibrated
 
@@ -1795,6 +2456,8 @@ def run_pipeline(
     *,
     save_intermediates: bool = False,
     output_dir: str | Path | None = None,
+    extract_datasets: bool = False,
+    env_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Run steps 1-4 and return joined dashboard records plus worksheet metadata.
@@ -1818,26 +2481,41 @@ def run_pipeline(
         out_dir = new_workbook_session_dir(xml_path.stem)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: full dashboard component hierarchy
+    log_status("Parsing dashboard component hierarchy from workbook XML...")
     dashboards_hierarchy = parse_tableau_dashboards(xml_path)
 
-    # Step 2: retain standard device layout only
+    log_status("Pruning standard device layout hierarchy...")
     dashboards_device_layout = prune_standard_layout(copy.deepcopy(dashboards_hierarchy))
 
-    # Step 3: viewpoints per dashboard window
+    log_status("Extracting dashboard viewpoints and window metadata...")
     dashboard_windows = extract_dashboard_windows(xml_path)
 
-    # Step 4: raw worksheets metadata from the workbook XML
+    log_status("Fetching worksheet metadata blocks from workbook XML...")
     worksheets = extract_worksheets_content(xml_path)
+    log_status("Extracting dashboard window navigation records...")
     window_records = extract_window_navigation_records(xml_path)
 
+    log_status("Combining device layouts with dashboard viewpoints...")
     device_layout_by_name = index_device_layouts(dashboards_device_layout)
     viewpoints_by_name = index_viewpoints(dashboard_windows)
     combined_dashboards = combine_dashboards(device_layout_by_name, viewpoints_by_name)
+    log_status("Building workbook name catalog...")
     name_catalog = extract_workbook_name_catalog(
         dashboards_device_layout,
         worksheets,
         window_records,
+    )
+    log_status("Extracting viewpoint container catalog...")
+    viewpoint_container_catalog = extract_workbook_viewpoint_container_catalog(
+        combined_dashboards,
+        name_catalog,
+    )
+    log_status("Parsing workbook parameters from XML...")
+    parameter_catalog = extract_workbook_parameters_from_xml(xml_path)
+    log_status("Mapping parameter controls to dashboards...")
+    parameter_controls_catalog = extract_workbook_parameter_controls(
+        combined_dashboards,
+        parameter_catalog,
     )
 
     result = {
@@ -1848,10 +2526,36 @@ def run_pipeline(
         "dashboard_windows": dashboard_windows,
         "worksheets": worksheets,
         "name_catalog": name_catalog,
+        "viewpoint_container_catalog": viewpoint_container_catalog,
+        "parameter_catalog": parameter_catalog,
+        "parameter_controls_catalog": parameter_controls_catalog,
         "combined_dashboards": combined_dashboards,
     }
 
+    if extract_datasets or save_intermediates:
+        log_status("Running datasource inventory and dataset extraction...")
+        dataset_result = run_dataset_extraction(
+            xml_path,
+            out_dir,
+            env_path=env_path or APP_DIR / ".env",
+        )
+        result["dataset_extraction"] = {
+            "excel_path": dataset_result["excel_path"],
+            "catalog_path": dataset_result["catalog_path"],
+            "query_output_dir": dataset_result["query_output_dir"],
+        }
+        result["datasource_catalog"] = dataset_result["catalog"]
+
     if save_intermediates:
+        worksheet_parse_result = run_worksheet_parse(xml_path, out_dir, stem=xml_path.stem)
+        result["worksheet_parse"] = {
+            "parsed_json_path": worksheet_parse_result["parsed_json_path"],
+            "tags_csv_path": worksheet_parse_result["tags_csv_path"],
+        }
+        result["worksheet_summary"] = worksheet_parse_result["summary"]
+        result["worksheets_parsed"] = worksheet_parse_result["worksheets_parsed"]
+
+        log_status("Saving intermediate parser artifacts to session folder...")
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = xml_path.stem
 
@@ -1872,6 +2576,16 @@ def run_pipeline(
             json.dump(worksheets, f, indent=2, ensure_ascii=False)
 
         save_workbook_name_catalog_csv(name_catalog, out_dir / f"{stem}_names.csv")
+        save_viewpoint_container_catalog_csv(
+            viewpoint_container_catalog,
+            out_dir / f"{stem}_viewpoint_containers.csv",
+        )
+        save_workbook_parameters_csv(parameter_catalog, out_dir / f"{stem}_parameters.csv")
+        save_parameter_controls_csv(
+            parameter_controls_catalog,
+            out_dir / f"{stem}_parameter_controls.csv",
+        )
+        log_status("Intermediate parser artifacts saved.")
 
     return result
 
@@ -1962,6 +2676,86 @@ def discover_calibrated_files(base_dir: Path | None = None) -> list[Path]:
 def load_calibrated_layouts_file(path: str | Path) -> list[dict[str, Any]]:
     with Path(path).open("r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def discover_combined_dashboards_file(calibrated_path: Path) -> Path | None:
+    calibrated_path = Path(calibrated_path)
+    sibling = calibrated_path.with_name(
+        calibrated_path.name.replace("_calibrated_layouts.json", "_combined_dashboards.json")
+    )
+    if sibling.exists():
+        return sibling
+    matches = sorted(calibrated_path.parent.glob("*_combined_dashboards.json"))
+    return matches[0] if matches else None
+
+
+def discover_workbook_xml_for_calibrated(calibrated_path: Path) -> Path | None:
+    calibrated_path = Path(calibrated_path)
+    parent = calibrated_path.parent
+    extracted = sorted(parent.glob("extracted/*.twb"))
+    if extracted:
+        return extracted[0]
+    twbs = sorted(parent.rglob("*.twb"))
+    return twbs[0] if twbs else None
+
+
+def rehydrate_calibrated_layouts(
+    layouts: list[dict[str, Any]],
+    calibrated_path: Path,
+    *,
+    name_catalog: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Rebuild calibrated component lists from sibling combined-dashboard JSON.
+
+    Older ``*_calibrated_layouts.json`` files may omit paramctrl components that
+    were added after calibration; this keeps the viewer in sync without rerunning
+    the full calibration UI.
+    """
+    calibrated_path = Path(calibrated_path)
+    combined_path = discover_combined_dashboards_file(calibrated_path)
+    xml_path = discover_workbook_xml_for_calibrated(calibrated_path)
+    if combined_path is None or xml_path is None:
+        return layouts
+
+    with combined_path.open("r", encoding="utf-8") as f:
+        combined_dashboards = json.load(f)
+    combined_by_name = {item["dashboard_name"]: item for item in combined_dashboards}
+    dashboard_names = set(combined_by_name)
+    parameter_catalog = extract_workbook_parameters_from_xml(xml_path)
+    if name_catalog is None:
+        name_catalog = _load_name_catalog_for_layouts(calibrated_path)
+
+    rehydrated: list[dict[str, Any]] = []
+    for dashboard in layouts:
+        name = dashboard["dashboard_name"]
+        calibration = dashboard.get("calibration")
+        if name not in combined_by_name or not calibration:
+            rehydrated.append(dashboard)
+            continue
+
+        cal_record = {
+            "dashboard_name": name,
+            "reference_viewpoint": calibration["reference_viewpoint"],
+            "actual_x": calibration["actual_x"],
+            "actual_y": calibration["actual_y"],
+            "actual_w": calibration["actual_w"],
+            "actual_h": calibration["actual_h"],
+        }
+        layout_tree = build_dashboard_layout_tree(
+            combined_by_name[name],
+            parameter_catalog=parameter_catalog,
+        )
+        fresh = apply_pixel_calibration(layout_tree, cal_record)
+        fresh["parameters"] = layout_tree.get("parameters") or []
+        if name_catalog:
+            annotate_button_navigation(
+                fresh.get("components") or [],
+                name_catalog,
+                dashboard_names=dashboard_names,
+            )
+        rehydrated.append(fresh)
+    return rehydrated
 
 
 def discover_name_catalog_file(calibrated_path: Path) -> Path | None:
@@ -2313,6 +3107,285 @@ def _render_button_layer_html(
                 """
 
 
+def _strip_tableau_literal(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        return text[1:-1]
+    return text
+
+
+def streamlit_slider_args(component: dict[str, Any]) -> dict[str, Any]:
+    """Build kwargs for ``st.slider`` from a calibrated paramctrl component."""
+    min_v = _parse_numeric(component.get("range_min") or 0)
+    max_v = _parse_numeric(component.get("range_max") or 100)
+    step = _parse_numeric(component.get("range_granularity") or 1) or 1.0
+    if step <= 0:
+        step = 1.0
+
+    value = _parse_numeric(component.get("current_value") or min_v)
+    value = max(min_v, min(max_v, value))
+    steps_from_min = round((value - min_v) / step)
+    value = min_v + steps_from_min * step
+    value = max(min_v, min(max_v, value))
+
+    label = _paramctrl_label_text(component)
+    datatype = str(component.get("datatype") or "").lower()
+    use_int = datatype == "integer" or (
+        abs(step - round(step)) < 1e-9
+        and abs(min_v - round(min_v)) < 1e-9
+        and abs(max_v - round(max_v)) < 1e-9
+    )
+
+    if use_int:
+        return {
+            "label": label,
+            "min_value": int(round(min_v)),
+            "max_value": int(round(max_v)),
+            "value": int(round(value)),
+            "step": max(1, int(round(step))),
+        }
+
+    return {
+        "label": label,
+        "min_value": float(min_v),
+        "max_value": float(max_v),
+        "value": float(value),
+        "step": float(step),
+    }
+
+
+def paramctrl_slider_components(components: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Return paramctrl components that should render as Streamlit sliders."""
+    return [
+        component
+        for component in components or []
+        if component.get("component_type") == "paramctrl" and component.get("render_as") == "slider"
+    ]
+
+
+def render_streamlit_paramctrl_sliders(
+    components: list[dict[str, Any]] | None,
+    *,
+    dashboard_name: str,
+) -> None:
+    """Render range parameter controls with native ``st.slider`` widgets."""
+    import streamlit as st
+
+    sliders = paramctrl_slider_components(components)
+    if not sliders:
+        return
+
+    st.markdown("**Range parameters**")
+    if len(sliders) == 1:
+        component = sliders[0]
+        slider_key = (
+            f"param-slider::{dashboard_name}::"
+            f"{component.get('param') or component.get('column_name') or 0}"
+        )
+        st.slider(key=slider_key, **streamlit_slider_args(component))
+        return
+
+    columns = st.columns(len(sliders))
+    for idx, component in enumerate(sliders):
+        with columns[idx]:
+            slider_key = (
+                f"param-slider::{dashboard_name}::"
+                f"{component.get('param') or component.get('column_name') or idx}"
+            )
+            st.slider(key=slider_key, **streamlit_slider_args(component))
+
+
+def _parse_numeric(value: Any) -> float:
+    try:
+        return float(_strip_tableau_literal(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _paramctrl_label_text(component: dict[str, Any]) -> str:
+    title = str(component.get("title_text") or "").strip()
+    caption = str(component.get("caption") or "").strip()
+    if title:
+        return title
+    if caption:
+        return caption
+    return str(component.get("name") or "Parameter").strip()
+
+
+def _infer_paramctrl_label_position(component: dict[str, Any], w: float, h: float) -> str:
+    """
+    Infer whether the label sits to the left or above the control.
+
+    Tableau compact paramctrl zones are wide and shallow when the label is inline
+    on the left; taller zones stack the label above the dropdown or slider.
+    """
+    xml = component.get("xml") or {}
+    try:
+        xml_w = float(xml.get("w") or w)
+        xml_h = float(xml.get("h") or h)
+    except (TypeError, ValueError):
+        xml_w, xml_h = w, h
+    aspect = xml_w / max(xml_h, 1.0)
+    if aspect >= 9.0 or h <= 30:
+        return "left"
+    return "top"
+
+
+def _paramctrl_label_align_class(component: dict[str, Any]) -> str:
+    align = str(component.get("title_align") or "").strip().lower()
+    if align in {"1", "center", "centre"}:
+        return "paramctrl-label-align-center"
+    if align in {"2", "right"}:
+        return "paramctrl-label-align-right"
+    return "paramctrl-label-align-left"
+
+
+def _paramctrl_show_slider_readout(component: dict[str, Any], h: float, label_position: str) -> bool:
+    if component.get("hide_readout"):
+        return False
+    if label_position == "left":
+        return False
+    return h >= 36
+
+
+def _paramctrl_show_slider_bounds(h: float, label_position: str) -> bool:
+    if label_position == "left":
+        return False
+    return h >= 48
+
+
+def _render_paramctrl_control_html(
+    component: dict[str, Any],
+    *,
+    render_as: str,
+    caption: str,
+    param: str,
+    h: float,
+    label_position: str,
+) -> str:
+    if render_as == "slider":
+        slider_args = streamlit_slider_args(component)
+        min_val = slider_args["min_value"]
+        max_val = slider_args["max_value"]
+        step = slider_args["step"]
+        value = slider_args["value"]
+        parts: list[str] = []
+        if _paramctrl_show_slider_readout(component, h, label_position):
+            parts.append(
+                f'<div class="paramctrl-slider-readout" data-for="{param}">{html.escape(str(value))}</div>'
+            )
+        parts.append(
+            f'<input type="range" class="paramctrl-slider" data-param="{param}" '
+            f'min="{html.escape(str(min_val))}" max="{html.escape(str(max_val))}" '
+            f'step="{html.escape(str(step))}" value="{html.escape(str(value))}" '
+            f'aria-label="{caption}" />'
+        )
+        if _paramctrl_show_slider_bounds(h, label_position):
+            parts.append(
+                f'<div class="paramctrl-slider-bounds">'
+                f"<span>{html.escape(str(min_val))}</span>"
+                f"<span>{html.escape(str(max_val))}</span>"
+                f"</div>"
+            )
+        return "".join(parts)
+
+    if render_as == "select":
+        options: list[str] = []
+        members = component.get("members") or []
+        aliases = component.get("aliases") or {}
+        current_value = _strip_tableau_literal(component.get("current_value") or "")
+        if members:
+            for member in members:
+                raw_value = _strip_tableau_literal(member.get("value"))
+                label = member.get("alias") or aliases.get(member.get("value") or "") or raw_value
+                selected = " selected" if raw_value == current_value else ""
+                options.append(
+                    f'<option value="{html.escape(raw_value)}"{selected}>'
+                    f"{html.escape(str(label))}</option>"
+                )
+        elif aliases:
+            for key, label in aliases.items():
+                raw_value = _strip_tableau_literal(key)
+                selected = " selected" if raw_value == current_value else ""
+                options.append(
+                    f'<option value="{html.escape(raw_value)}"{selected}>'
+                    f"{html.escape(str(label))}</option>"
+                )
+        if not options:
+            options.append(f"<option selected>{caption}</option>")
+        return (
+            f'<select class="paramctrl-select" data-param="{param}" aria-label="{caption}">'
+            f'{"".join(options)}</select>'
+        )
+
+    return f'<div class="paramctrl-compact">{caption}</div>'
+
+
+def _render_paramctrl_layer_html(
+    component: dict[str, Any],
+    *,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    z_index: int,
+) -> str:
+    render_as = component.get("render_as") or "compact"
+    caption = html.escape(str(component.get("caption") or component.get("name") or "Parameter"))
+    label_text = html.escape(_paramctrl_label_text(component))
+    mode = html.escape(str(component.get("mode") or ""))
+    param = html.escape(str(component.get("param") or ""))
+
+    tooltip_bits = [label_text]
+    if param:
+        tooltip_bits.append(param)
+    if mode:
+        tooltip_bits.append(f"mode: {mode}")
+    if component.get("param_domain_type"):
+        tooltip_bits.append(f"domain: {component['param_domain_type']}")
+    title_attr = html.escape(" | ".join(tooltip_bits))
+
+    label_position = _infer_paramctrl_label_position(component, w, h)
+    raw_label = _paramctrl_label_text(component)
+    label_text = html.escape(raw_label)
+
+    zone_classes = [
+        "paramctrl-zone",
+        f"paramctrl-{render_as}",
+        f"paramctrl-label-{label_position}",
+    ]
+
+    control_html = _render_paramctrl_control_html(
+        component,
+        render_as=render_as,
+        caption=caption,
+        param=param,
+        h=h,
+        label_position=label_position,
+    )
+
+    if raw_label:
+        label_classes = ["paramctrl-label", _paramctrl_label_align_class(component)]
+        body_html = (
+            f'<div class="paramctrl-body">'
+            f'<div class="{" ".join(label_classes)}">{label_text}</div>'
+            f'<div class="paramctrl-control">{control_html}</div>'
+            f"</div>"
+        )
+    else:
+        body_html = f'<div class="paramctrl-body paramctrl-body-control-only">{control_html}</div>'
+
+    style = _positioned_zone_style(x, y, w, h, z_index)
+    class_attr = html.escape(" ".join(zone_classes))
+    return f"""
+                <div class="{class_attr}" title="{title_attr}" style="{style}">
+                  {body_html}
+                </div>
+                """
+
+
 def _render_generic_component_layer_html(
     component: dict[str, Any],
     *,
@@ -2339,6 +3412,7 @@ COMPONENT_LAYER_RENDERERS: dict[str, Callable[..., str]] = {
     "formatted-text": _render_formatted_text_layer_html,
     "bitmap": _render_bitmap_layer_html,
     "button": _render_button_layer_html,
+    "paramctrl": _render_paramctrl_layer_html,
 }
 
 
@@ -2576,10 +3650,129 @@ def render_dashboard_html(
             height: 100%;
             display: block;
           }}
+          .paramctrl-zone {{
+            position: absolute;
+            box-sizing: border-box;
+            border: 1px solid #7c3aed;
+            background: rgba(124, 58, 237, 0.06);
+            padding: 1px 2px;
+            overflow: hidden;
+            cursor: default;
+          }}
+          .paramctrl-body {{
+            display: flex;
+            width: 100%;
+            height: 100%;
+            min-width: 0;
+            min-height: 0;
+            gap: 3px;
+          }}
+          .paramctrl-body-control-only {{
+            align-items: stretch;
+            justify-content: stretch;
+          }}
+          .paramctrl-label-left .paramctrl-body {{
+            flex-direction: row;
+            align-items: center;
+          }}
+          .paramctrl-label-top .paramctrl-body {{
+            flex-direction: column;
+            justify-content: center;
+          }}
+          .paramctrl-label {{
+            flex: 0 1 auto;
+            font-size: 9px;
+            font-weight: 600;
+            color: #4c1d95;
+            line-height: 1.1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            pointer-events: none;
+          }}
+          .paramctrl-label-left .paramctrl-label {{
+            max-width: 42%;
+          }}
+          .paramctrl-label-top .paramctrl-label {{
+            width: 100%;
+            flex: 0 0 auto;
+          }}
+          .paramctrl-label-align-left {{
+            text-align: left;
+          }}
+          .paramctrl-label-align-center {{
+            text-align: center;
+          }}
+          .paramctrl-label-align-right {{
+            text-align: right;
+          }}
+          .paramctrl-control {{
+            flex: 1 1 auto;
+            min-width: 0;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+          }}
+          .paramctrl-select {{
+            width: 100%;
+            max-width: 100%;
+            pointer-events: auto;
+            cursor: pointer;
+            flex: 1 1 auto;
+            min-height: 0;
+            height: 100%;
+            background: #ffffff;
+            color: #1f2937;
+            border: 1px solid #c4b5fd;
+            border-radius: 2px;
+            font-size: 10px;
+            padding: 0 2px;
+          }}
+          .paramctrl-compact {{
+            flex: 1 1 auto;
+            min-height: 0;
+            font-size: 10px;
+            color: #4c1d95;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: flex;
+            align-items: center;
+          }}
+          .paramctrl-slider-readout {{
+            flex: 0 0 auto;
+            font-size: 9px;
+            font-weight: 700;
+            color: #1f2937;
+            text-align: center;
+            line-height: 1;
+            pointer-events: none;
+          }}
+          .paramctrl-slider {{
+            width: 100%;
+            pointer-events: auto;
+            cursor: pointer;
+            flex: 1 1 auto;
+            min-height: 0;
+            height: 100%;
+            margin: 0;
+            accent-color: #7c3aed;
+          }}
+          .paramctrl-slider-bounds {{
+            flex: 0 0 auto;
+            display: flex;
+            justify-content: space-between;
+            font-size: 8px;
+            color: #6b7280;
+            line-height: 1;
+            pointer-events: none;
+          }}
           .viewpoint-zone:hover,
           .formatted-text-zone:hover,
           .bitmap-zone:hover,
           .button-zone:hover,
+          .paramctrl-zone:hover,
           .generic-zone:hover {{
             outline: 2px solid #111827;
           }}
@@ -2602,12 +3795,20 @@ def _component_preview_row(component: dict[str, Any]) -> dict[str, Any]:
         "name": component.get("name"),
         "button_type": component.get("button_type"),
         "param": component.get("param"),
+        "mode": component.get("mode"),
+        "column_name": component.get("column_name"),
+        "param_domain_type": component.get("param_domain_type"),
+        "render_as": component.get("render_as"),
+        "caption": component.get("caption"),
+        "title_text": component.get("title_text"),
+        "range_min": component.get("range_min"),
+        "range_max": component.get("range_max"),
+        "range_granularity": component.get("range_granularity"),
         "image_path": component.get("image_path"),
         "target_id": component.get("target_id"),
         "target_name": component.get("target_name"),
         "target_type": component.get("target_type"),
         "target_navigable": component.get("target_navigable", False),
-        "caption": component.get("caption"),
         "tooltip": component.get("tooltip"),
         "actual_x": component.get("actual_x"),
         "actual_y": component.get("actual_y"),
@@ -2655,9 +3856,15 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
     )
 
     @st.cache_data
-    def _load_calibrated_layouts_cached(path: str, mtime: float) -> list[dict[str, Any]]:
-        del mtime
-        return load_calibrated_layouts_file(path)
+    def _load_calibrated_layouts_cached(
+        path: str,
+        calibrated_mtime: float,
+        combined_mtime: float,
+        xml_mtime: float,
+    ) -> list[dict[str, Any]]:
+        del calibrated_mtime, combined_mtime, xml_mtime
+        layouts = load_calibrated_layouts_file(path)
+        return rehydrate_calibrated_layouts(layouts, Path(path))
 
     discovered = discover_calibrated_files(app_dir)
     if not discovered:
@@ -2690,9 +3897,14 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             index=discovered.index(default_path) if default_path in discovered else 0,
         )
 
+        calibrated_file = Path(calibrated_path)
+        combined_file = discover_combined_dashboards_file(calibrated_file)
+        xml_file = discover_workbook_xml_for_calibrated(calibrated_file)
         layouts = _load_calibrated_layouts_cached(
-            str(calibrated_path),
-            Path(calibrated_path).stat().st_mtime,
+            str(calibrated_file),
+            calibrated_file.stat().st_mtime,
+            combined_file.stat().st_mtime if combined_file else 0.0,
+            xml_file.stat().st_mtime if xml_file else 0.0,
         )
         dashboard_names = [item["dashboard_name"] for item in layouts]
         name_catalog = _load_name_catalog_for_layouts(Path(calibrated_path))
@@ -2736,17 +3948,19 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
     ]
     calibration = dashboard.get("calibration", {})
 
-    metric_cols = st.columns(7)
+    metric_cols = st.columns(8)
     metric_cols[0].metric("Dashboard width", f"{size['w']} px")
     metric_cols[1].metric("Dashboard height", f"{size['h']} px")
     metric_cols[2].metric("Viewpoints", type_counts.get("viewpoint", 0))
-    metric_cols[3].metric("Text blocks", type_counts.get("formatted-text", 0))
-    metric_cols[4].metric("Bitmaps", type_counts.get("bitmap", 0))
-    metric_cols[5].metric("Buttons", type_counts.get("button", 0))
-    metric_cols[6].metric("Calibration sheet", calibration.get("reference_viewpoint", "—"))
+    metric_cols[3].metric("Parameters", type_counts.get("paramctrl", 0))
+    metric_cols[4].metric("Text blocks", type_counts.get("formatted-text", 0))
+    metric_cols[5].metric("Bitmaps", type_counts.get("bitmap", 0))
+    metric_cols[6].metric("Buttons", type_counts.get("button", 0))
+    metric_cols[7].metric("Calibration sheet", calibration.get("reference_viewpoint", "—"))
 
     st.markdown(
         "Layers render in source JSON order. Click a mapped navigation button to switch dashboards. "
+        "Parameter sliders and dropdowns render on the canvas at their layout coordinates. "
         "Later objects appear above earlier ones when overlapping."
     )
 

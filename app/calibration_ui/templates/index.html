@@ -10,114 +10,272 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=3" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=8" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
     <div class="app">
-      <header class="topbar glass">
-        <div class="brand">
+      <aside class="sidebar glass" aria-label="Workflow navigation">
+        <div class="sidebar-brand">
           <span class="mark"></span>
           <div>
-            <h1>Tableau to Streamlit Studio</h1>
-            <p class="tagline">Convert Tableau workbooks into Streamlit code.</p>
+            <p class="sidebar-title">Studio</p>
+            <p class="sidebar-sub">Tableau migration</p>
           </div>
         </div>
-        <p class="file-chip" id="file-chip" hidden></p>
-      </header>
 
-      <section class="welcome" id="welcome">
-        <button type="button" class="begin-btn" id="begin-btn">Begin</button>
-      </section>
+        <nav class="sidebar-nav">
+          <p class="sidebar-label">Workflow</p>
+          <button type="button" class="nav-item" data-screen="welcome">
+            <span class="nav-step">1</span>
+            <span class="nav-copy">
+              <strong>Get Started</strong>
+              <span>Begin the conversion</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="tips">
+            <span class="nav-step">2</span>
+            <span class="nav-copy">
+              <strong>Instructions</strong>
+              <span>Read before you upload</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="upload">
+            <span class="nav-step">3</span>
+            <span class="nav-copy">
+              <strong>Upload Workbook</strong>
+              <span>Add your .twb or .twbx</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="datasources">
+            <span class="nav-step">4</span>
+            <span class="nav-copy">
+              <strong>Data Sources</strong>
+              <span>Review datasets and fields</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="worksheets">
+            <span class="nav-step">5</span>
+            <span class="nav-copy">
+              <strong>Worksheets Info</strong>
+              <span>Review parsed worksheet tags</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="calibration">
+            <span class="nav-step">6</span>
+            <span class="nav-copy">
+              <strong>Enter Coordinates</strong>
+              <span>Calibrate pixel bounds</span>
+            </span>
+          </button>
+        </nav>
 
-      <section class="tips-hero" id="tips-hero" hidden>
-        <div class="tips-card glass">
-          <h2>Before you upload your Tableau workbook</h2>
-          <ul class="tips-list">
-            <li>📦 Use a .twbx file whenever possible. It packages the workbook components needed for smoother parsing.</li>
-            <li>🔗 Embedded data sources are preferred for better reliability.</li>
-            <li>❄️ The best-supported source types are live Snowflake connections and Hyper extracts published to Tableau Server.</li>
-            <li>🧠 Most calculations are supported, but complex logic should ideally be moved to Snowflake.</li>
-            <li>📥 You can download calculated fields and formulas by data source for debugging.</li>
-            <li>🚦 The app flags calculations as easy or hard to convert and may suggest moving heavy logic upstream.</li>
-            <li>✅ You may be asked to provide key dimensions for selected dashboard objects to validate output accuracy.</li>
-            <li>🧩 The app generates separate code for each worksheet, making debugging and updates easier.</li>
-            <li>🎨 It aims to preserve text, buttons, images, and navigation elements closely to the Tableau design.</li>
-            <li>🚀 The goal is to speed up migration and provide a strong starting point, while final customization remains with the respective teams.</li>
-          </ul>
-          <button type="button" class="next-btn" id="tips-continue">Continue to Pixel bounds</button>
-        </div>
-      </section>
+        <p class="sidebar-foot" id="nav-footnote">Step through each page in order.</p>
+      </aside>
 
-      <main class="workspace" id="workspace" hidden>
-        <section class="cal-card glass" id="stage">
-          <header class="cal-head">
+      <div class="main">
+        <header class="topbar glass">
+          <div class="brand">
             <div>
-              <p class="eyebrow">Pixel bounds</p>
-              <p class="hint">
-                This is required to cross-validate and adjust the rendered dashboard components.
+              <h1>Tableau to Streamlit Studio</h1>
+              <p class="tagline">Convert Tableau workbooks into Streamlit code.</p>
+            </div>
+          </div>
+          <p class="file-chip" id="file-chip" hidden></p>
+        </header>
+
+        <div class="page-shell">
+          <section class="page welcome" id="page-welcome" data-screen="welcome">
+            <div class="welcome-card glass">
+              <p class="eyebrow">Step 1</p>
+              <h2>Welcome</h2>
+              <p class="lede">
+                This studio walks you through uploading a Tableau workbook, reading the setup
+                instructions, and entering pixel bounds so the generated Streamlit layout matches
+                your dashboard.
               </p>
+              <button type="button" class="begin-btn" id="begin-btn">Get Started</button>
             </div>
-            <p class="progress" id="progress">0 / 0</p>
-          </header>
+          </section>
 
-          <div class="upload-panel" id="upload-panel">
-            <p class="lede">Upload a <code>.twb</code> or packed <code>.twbx</code> to begin calibration.</p>
-            <label class="dropzone" id="dropzone">
-              <input id="file-input" type="file" accept=".twb,.twbx,.xml" hidden />
-              <span class="drop-icon"></span>
-              <strong>Drop a file here</strong>
-              <span>or click to choose</span>
-            </label>
-            <p class="status-line" id="upload-status" hidden></p>
-          </div>
-
-          <ul class="completed-list" id="completed-list"></ul>
-          <div class="current-card" id="current-card" hidden>
-            <p class="prompt" id="bounds-prompt"></p>
-            <p class="worksheet" id="worksheet-name" hidden></p>
-            <h2 id="dashboard-name" hidden></h2>
-            <p class="eyebrow" id="current-kicker" hidden></p>
-            <div class="boxes" id="boxes">
-              <label class="box-field">
-                <span>X · left</span>
-                <input id="box-x" inputmode="decimal" autocomplete="off" tabindex="1" />
-              </label>
-              <label class="box-field">
-                <span>Y · top</span>
-                <input id="box-y" inputmode="decimal" autocomplete="off" tabindex="2" />
-              </label>
-              <label class="box-field">
-                <span>W · width</span>
-                <input id="box-w" inputmode="decimal" autocomplete="off" tabindex="3" />
-              </label>
-              <label class="box-field">
-                <span>H · height</span>
-                <input id="box-h" inputmode="decimal" autocomplete="off" tabindex="4" />
-              </label>
-              <button type="button" class="submit-square" id="submit-btn" hidden tabindex="5" aria-label="Submit dashboard">
-                ✓
-              </button>
+          <section class="page tips-hero" id="page-tips" data-screen="tips" hidden>
+            <div class="tips-card glass">
+              <p class="eyebrow">Step 2</p>
+              <h2>Before you upload your Tableau workbook</h2>
+              <ul class="tips-list">
+                <li>📦 Use a .twbx file whenever possible. It packages the workbook components needed for smoother parsing.</li>
+                <li>🔗 Embedded data sources are preferred for better reliability.</li>
+                <li>❄️ The best-supported source types are live Snowflake connections and Hyper extracts published to Tableau Server.</li>
+                <li>🧠 Most calculations are supported, but complex logic should ideally be moved to Snowflake.</li>
+                <li>📥 You can download calculated fields and formulas by data source for debugging.</li>
+                <li>🚦 The app flags calculations as easy or hard to convert and may suggest moving heavy logic upstream.</li>
+                <li>✅ You may be asked to provide key dimensions for selected dashboard objects to validate output accuracy.</li>
+                <li>🧩 The app generates separate code for each worksheet, making debugging and updates easier.</li>
+                <li>🎨 It aims to preserve text, buttons, images, and navigation elements closely to the Tableau design.</li>
+                <li>🚀 The goal is to speed up migration and provide a strong starting point, while final customization remains with the respective teams.</li>
+              </ul>
+              <button type="button" class="next-btn" id="tips-continue">Continue to Upload Workbook</button>
             </div>
-            <p class="xml-hint" id="xml-hint"></p>
-          </div>
-          <div class="launch-card" id="launch-card" hidden>
-            <span class="tick-lg">✓</span>
-            <h2>Calibration complete</h2>
-            <p>The Streamlit viewer is opening in a separate terminal.</p>
-            <a id="streamlit-link" href="http://localhost:8501" target="_blank" rel="noreferrer">Open viewer</a>
-          </div>
-        </section>
-      </main>
+          </section>
+
+          <section class="page upload-page" id="page-upload" data-screen="upload" hidden>
+            <section class="cal-card glass">
+              <header class="cal-head">
+                <div>
+                  <p class="eyebrow">Step 3</p>
+                  <h2>Upload Workbook</h2>
+                  <p class="hint">
+                    Upload a <code>.twb</code> or packed <code>.twbx</code> file to parse dashboards,
+                    worksheets, and layout metadata.
+                  </p>
+                </div>
+              </header>
+
+              <div class="upload-panel" id="upload-panel">
+                <label class="dropzone" id="dropzone">
+                  <input id="file-input" type="file" accept=".twb,.twbx,.xml" hidden />
+                  <span class="drop-icon"></span>
+                  <strong>Drop a file here</strong>
+                  <span>or click to choose</span>
+                </label>
+                <p class="status-line" id="upload-status" hidden></p>
+              </div>
+            </section>
+          </section>
+
+          <section class="page datasources-page" id="page-datasources" data-screen="datasources" hidden>
+            <section class="cal-card glass" id="datasources-stage">
+              <header class="cal-head">
+                <div>
+                  <p class="eyebrow">Step 4</p>
+                  <h2>Data Sources</h2>
+                  <p class="hint">
+                    Review parsed datasets, field inventory, calculations, and Snowflake parquet
+                    extracts before entering pixel coordinates.
+                  </p>
+                </div>
+                <div class="ds-summary-chip" id="ds-summary-chip" hidden></div>
+              </header>
+
+              <div class="datasources-empty" id="datasources-empty" hidden>
+                <p>Upload a workbook first to parse data sources and datasets.</p>
+                <button type="button" class="next-btn" id="goto-upload-from-ds">Go to Upload Workbook</button>
+              </div>
+
+              <p class="status-line" id="datasources-status" hidden></p>
+              <div class="ds-overview" id="ds-overview" hidden></div>
+              <div class="ds-list" id="ds-list"></div>
+
+              <div class="ds-actions" id="ds-actions" hidden>
+                <button type="button" class="next-btn" id="ds-continue-btn">Continue to Worksheets Info</button>
+              </div>
+            </section>
+          </section>
+
+          <section class="page worksheets-page" id="page-worksheets" data-screen="worksheets" hidden>
+            <section class="cal-card glass" id="worksheets-stage">
+              <header class="cal-head">
+                <div>
+                  <p class="eyebrow">Step 5</p>
+                  <h2>Worksheets Info</h2>
+                  <p class="hint">
+                    Review parsed worksheet XML structure, tag coverage, and generated audit
+                    artifacts before entering pixel coordinates.
+                  </p>
+                </div>
+                <div class="ws-summary-chip" id="ws-summary-chip" hidden></div>
+              </header>
+
+              <div class="worksheets-empty" id="worksheets-empty" hidden>
+                <p>Upload a workbook first to parse worksheet XML and tag coverage.</p>
+                <button type="button" class="next-btn" id="goto-upload-from-ws">Go to Upload Workbook</button>
+              </div>
+
+              <p class="status-line" id="worksheets-status" hidden></p>
+              <div class="ws-overview" id="ws-overview" hidden></div>
+              <div class="ws-artifacts" id="ws-artifacts" hidden></div>
+              <div class="ws-list" id="ws-list"></div>
+              <div class="ws-matrix-wrap" id="ws-matrix-wrap" hidden>
+                <h3>Tag coverage preview</h3>
+                <div class="ws-matrix-scroll" id="ws-matrix-scroll"></div>
+              </div>
+
+              <div class="ws-actions" id="ws-actions" hidden>
+                <button type="button" class="next-btn" id="ws-continue-btn">Continue to Enter Coordinates</button>
+              </div>
+            </section>
+          </section>
+
+          <section class="page calibration-page" id="page-calibration" data-screen="calibration" hidden>
+            <section class="cal-card glass" id="stage">
+              <header class="cal-head">
+                <div>
+                  <p class="eyebrow">Step 6</p>
+                  <h2>Enter Coordinates</h2>
+                  <p class="hint">
+                    Enter the pixel bounds for one reference sheet on each dashboard. This is
+                    required to cross-validate and adjust the rendered dashboard components.
+                  </p>
+                </div>
+                <p class="progress" id="progress">0 / 0</p>
+              </header>
+
+              <div class="calibration-empty" id="calibration-empty" hidden>
+                <p>Upload a workbook first, then return here to enter pixel bounds.</p>
+                <button type="button" class="next-btn" id="goto-upload-btn">Go to Upload Workbook</button>
+              </div>
+
+              <p class="status-line" id="calibration-status" hidden></p>
+
+              <ul class="completed-list" id="completed-list"></ul>
+              <div class="current-card" id="current-card" hidden>
+                <p class="prompt" id="bounds-prompt"></p>
+                <p class="worksheet" id="worksheet-name" hidden></p>
+                <h2 id="dashboard-name" hidden></h2>
+                <p class="eyebrow" id="current-kicker" hidden></p>
+                <div class="boxes" id="boxes">
+                  <label class="box-field">
+                    <span>X · left</span>
+                    <input id="box-x" inputmode="decimal" autocomplete="off" tabindex="1" />
+                  </label>
+                  <label class="box-field">
+                    <span>Y · top</span>
+                    <input id="box-y" inputmode="decimal" autocomplete="off" tabindex="2" />
+                  </label>
+                  <label class="box-field">
+                    <span>W · width</span>
+                    <input id="box-w" inputmode="decimal" autocomplete="off" tabindex="3" />
+                  </label>
+                  <label class="box-field">
+                    <span>H · height</span>
+                    <input id="box-h" inputmode="decimal" autocomplete="off" tabindex="4" />
+                  </label>
+                  <button type="button" class="submit-square" id="submit-btn" hidden tabindex="5" aria-label="Submit dashboard">
+                    ✓
+                  </button>
+                </div>
+                <p class="xml-hint" id="xml-hint"></p>
+              </div>
+              <div class="launch-card" id="launch-card" hidden>
+                <span class="tick-lg">✓</span>
+                <h2>Calibration complete</h2>
+                <p>The Streamlit viewer is opening in a separate terminal.</p>
+                <a id="streamlit-link" href="http://localhost:8501" target="_blank" rel="noreferrer">Open viewer</a>
+              </div>
+            </section>
+          </section>
+        </div>
+      </div>
     </div>
 
     <div class="veil" id="veil" hidden>
       <div class="veil-card glass">
         <div class="spinner"></div>
         <p id="veil-text">Preparing workbook…</p>
-        <p class="veil-sub">This can take 10–20 seconds.</p>
+        <div class="veil-status-feed" id="veil-status-feed" aria-live="polite"></div>
+        <p class="veil-sub" id="veil-sub">Live parser status updates appear here.</p>
       </div>
     </div>
-    <script src="{{ url_for('static', filename='app.js') }}?v=3"></script>
+    <script src="{{ url_for('static', filename='app.js') }}?v=8"></script>
   </body>
 </html>

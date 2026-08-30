@@ -50,6 +50,28 @@
         Array.from(parsed.body.childNodes).forEach(function (node) {
           root.appendChild(document.importNode(node, true));
         });
+        initParamControls();
+      }
+
+      function initParamControls() {
+        document.querySelectorAll(".paramctrl-select").forEach(function (select) {
+          select.disabled = false;
+        });
+
+        document.querySelectorAll(".paramctrl-slider").forEach(function (slider) {
+          slider.disabled = false;
+          const zone = slider.closest(".paramctrl-zone");
+          const readout = zone
+            ? zone.querySelector(".paramctrl-slider-readout")
+            : null;
+          const syncReadout = function () {
+            if (readout) {
+              readout.textContent = slider.value;
+            }
+          };
+          slider.addEventListener("input", syncReadout);
+          syncReadout();
+        });
       }
 
       function onRender(event) {
