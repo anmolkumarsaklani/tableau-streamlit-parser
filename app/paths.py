@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -30,13 +29,17 @@ def safe_workbook_stem(name: str) -> str:
     return cleaned or "workbook"
 
 
-def new_workbook_session_dir(stem: str) -> Path:
-    """Create a timestamped session folder under ``user_workbooks/``."""
+def workbook_session_dir(stem: str) -> Path:
+    """Return a stable session folder per workbook; re-uploads overwrite the same directory."""
     ensure_user_workbooks_dir()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest = USER_WORKBOOKS_DIR / f"{safe_workbook_stem(stem)}_{stamp}"
+    dest = USER_WORKBOOKS_DIR / safe_workbook_stem(stem)
     dest.mkdir(parents=True, exist_ok=True)
     return dest
+
+
+def new_workbook_session_dir(stem: str) -> Path:
+    """Backward-compatible alias for :func:`workbook_session_dir`."""
+    return workbook_session_dir(stem)
 
 
 def parsed_output_path(filename: str, *, session_dir: Path | None = None) -> Path:

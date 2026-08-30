@@ -64,6 +64,8 @@ extract_dashboard_windows = _viewpoints.extract_dashboard_windows
 extract_worksheets_content = _worksheets.extract_worksheets_content
 run_worksheet_parse = _parse_worksheet_json.run_worksheet_parse
 load_worksheet_summary = _parse_worksheet_json.load_worksheet_summary
+build_quick_filter_display_names = _parse_worksheet_json.build_quick_filter_display_names
+build_worksheet_filter_index = _parse_worksheet_json.build_worksheet_filter_index
 run_dataset_extraction = _parse_datasets.run_dataset_extraction
 load_datasource_catalog = _parse_datasets.load_datasource_catalog
 get_datasource_from_catalog = _parse_datasets.get_datasource_from_catalog
@@ -803,6 +805,718 @@ def extract_workbook_parameter_controls(
 
         walk(hierarchy)
     return rows
+
+
+_FIELD_REF_RE = re.compile(r"^\[(?P<datasource>[^\]]+)\]\.\[(?P<field>[^\]]+)\]$")
+_NONE_FIELD_RE = re.compile(r"^none:(?P<name>[^:]+):")
+
+
+def _parse_field_reference(param: str | None) -> dict[str, str] | None:
+    """Parse ``[sqlproxy.id].[none:FIELD:nk]`` into datasource and field parts."""
+    if not param:
+        return None
+    match = _FIELD_REF_RE.match(str(param).strip())
+    if not match:
+        return None
+    field_token = match.group("field")
+    none_match = _NONE_FIELD_RE.match(field_token)
+    field_name = none_match.group("name") if none_match else field_token.strip("[]")
+    return {
+        "param": str(param).strip(),
+        "datasource_internal_name": match.group("datasource"),
+        "field_token": field_token,
+        "field_name": field_name,
+    }
+
+
+def infer_filter_render_as(mode: str | None) -> str:
+    control_mode = str(mode or "").lower()
+    if control_mode == "checkdropdown":
+        return "multiselect"
+    return "select"
+
+
+def layout_layer_z_index(component: dict[str, Any], fallback_index: int) -> int:
+    """Map a component to CSS z-index using its source JSON walk order."""
+    return int(component.get("order", fallback_index)) + 1
+
+
+def _field_matches_catalog_field(field_name: str, field_row: dict[str, Any]) -> bool:
+    internal = str(field_row.get("field_internal_name") or "").strip("[]")
+    return field_row.get("field_name") == field_name or internal == field_name
+
+
+def _resolve_dataset_columns(
+    dataset: dict[str, Any],
+    queries: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Resolve column names for a catalog dataset, even when preview loading failed."""
+    columns = [str(column) for column in (dataset.get("columns") or []) if column]
+    if columns:
+        return columns
+
+    for query in queries or []:
+        raw_columns = query.get("snowflake_result_columns")
+        if not raw_columns:
+            continue
+        parsed = [item.strip() for item in str(raw_columns).split(",") if item.strip()]
+        if parsed:
+            return parsed
+
+    for parquet_path in _iter_dataset_parquet_paths(dataset):
+        schema_columns = _read_parquet_schema_columns(parquet_path)
+        if schema_columns:
+            return schema_columns
+    return []
+
+
+def _read_parquet_schema_columns(parquet_path: Path) -> list[str]:
+    if not parquet_path.exists() or not parquet_path.is_file():
+        return []
+    try:
+        import pyarrow.parquet as pq
+
+        return [str(name) for name in pq.read_schema(parquet_path).names]
+    except Exception:
+        try:
+            import pandas as pd
+
+            return [str(name) for name in pd.read_parquet(parquet_path).columns]
+        except Exception:
+            return []
+
+
+def _iter_dataset_parquet_paths(dataset: dict[str, Any]) -> list[Path]:
+    """Return concrete parquet files for a catalog dataset, expanding chunk directories."""
+    candidates: list[Path] = []
+    files_raw = dataset.get("parquet_files")
+    if files_raw:
+        for item in str(files_raw).splitlines():
+            item = item.strip()
+            if item:
+                candidates.append(Path(item))
+    for key in ("parquet_path", "path"):
+        raw = dataset.get(key)
+        if raw:
+            candidates.append(Path(str(raw)))
+
+    files: list[Path] = []
+    seen: set[str] = set()
+    scanned_directories: set[str] = set()
+
+    for path in candidates:
+        if path.is_dir():
+            dir_key = str(path.resolve())
+            if dir_key in scanned_directories:
+                continue
+            scanned_directories.add(dir_key)
+            for parquet_file in sorted(path.glob("*.parquet")):
+                file_key = str(parquet_file.resolve())
+                if file_key in seen:
+                    continue
+                seen.add(file_key)
+                files.append(parquet_file)
+            continue
+
+        if path.suffix.lower() != ".parquet":
+            continue
+        file_key = str(path.resolve())
+        if file_key in seen or not path.exists():
+            continue
+        seen.add(file_key)
+        files.append(path)
+    return files
+
+
+def _dataset_parquet_paths(dataset: dict[str, Any]) -> list[Path]:
+    return _iter_dataset_parquet_paths(dataset)
+
+
+def _normalize_distinct_values(raw_values: Any) -> set[str]:
+    values: set[str] = set()
+    if raw_values is None:
+        return values
+    if isinstance(raw_values, (list, tuple, set)):
+        items = raw_values
+    else:
+        try:
+            items = raw_values.to_pylist()  # type: ignore[attr-defined]
+        except Exception:
+            items = [raw_values]
+    for item in items:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text:
+            values.add(text)
+    return values
+
+
+def _distinct_values_from_parquet_files(
+    parquet_files: list[Path],
+    field_name: str,
+    constraints: dict[str, list[str]] | None = None,
+    *,
+    columns_by_field: dict[str, set[str]] | None = None,
+) -> set[str]:
+    """Read distinct values for one field across parquet chunks, optionally constrained."""
+    if not parquet_files:
+        return set()
+
+    columns_by_field = columns_by_field or {}
+    constraints = {
+        key: [str(item) for item in values if str(item).strip()]
+        for key, values in (constraints or {}).items()
+        if values
+    }
+
+    def _candidate_columns(target_field: str) -> list[str]:
+        names = sorted(set(columns_by_field.get(target_field) or set()) | {target_field})
+        return names
+
+    values: set[str] = set()
+    files_by_directory: dict[str, list[Path]] = {}
+
+    for parquet_file in parquet_files:
+        if not parquet_file.exists() or not parquet_file.is_file():
+            continue
+        parent_key = str(parquet_file.parent.resolve())
+        files_by_directory.setdefault(parent_key, []).append(parquet_file)
+
+    target_columns = _candidate_columns(field_name)
+    if not target_columns:
+        return values
+
+    constraint_fields = list(constraints.keys())
+    read_columns: list[str] = []
+    for column_name in [*target_columns, *constraint_fields]:
+        if column_name not in read_columns:
+            read_columns.append(column_name)
+
+    try:
+        import pandas as pd
+
+        for directory_files in files_by_directory.values():
+            frames: list[Any] = []
+            for parquet_file in sorted(directory_files):
+                try:
+                    frames.append(pd.read_parquet(parquet_file, columns=read_columns))
+                except Exception:
+                    try:
+                        frames.append(pd.read_parquet(parquet_file))
+                    except Exception:
+                        continue
+            if not frames:
+                continue
+            frame = pd.concat(frames, ignore_index=True)
+            resolved_target = next(
+                (column for column in target_columns if column in frame.columns),
+                None,
+            )
+            if resolved_target is None:
+                continue
+            filtered = frame
+            for constraint_field, allowed in constraints.items():
+                allowed_set = {str(item) for item in allowed}
+                resolved_constraint = next(
+                    (
+                        column
+                        for column in _candidate_columns(constraint_field)
+                        if column in filtered.columns
+                    ),
+                    constraint_field if constraint_field in filtered.columns else None,
+                )
+                if resolved_constraint is None:
+                    continue
+                series = filtered[resolved_constraint].astype(str).str.strip()
+                filtered = filtered[series.isin(allowed_set)]
+            series = filtered[resolved_target].dropna().astype(str).str.strip()
+            values.update(item for item in series.unique().tolist() if item)
+        if values:
+            return values
+    except Exception:
+        pass
+
+    if constraints:
+        return values
+
+    try:
+        import pyarrow.dataset as pds
+
+        for directory_key, directory_files in files_by_directory.items():
+            try:
+                dataset = pds.dataset(
+                    [str(path) for path in sorted(directory_files)],
+                    format="parquet",
+                )
+            except Exception:
+                continue
+            resolved_target = next(
+                (column for column in target_columns if column in dataset.schema.names),
+                None,
+            )
+            if resolved_target is None:
+                continue
+            table = dataset.to_table(columns=[resolved_target])
+            values.update(_normalize_distinct_values(table[resolved_target]))
+        if values:
+            return values
+    except Exception:
+        pass
+
+    try:
+        import pandas as pd
+
+        for parquet_file in sorted(
+            path for paths in files_by_directory.values() for path in paths
+        ):
+            try:
+                frame = pd.read_parquet(parquet_file, columns=read_columns)
+            except Exception:
+                continue
+            resolved_target = next(
+                (column for column in target_columns if column in frame.columns),
+                None,
+            )
+            if resolved_target is None:
+                continue
+            series = frame[resolved_target].dropna().astype(str).str.strip()
+            values.update(item for item in series.unique().tolist() if item)
+    except Exception:
+        pass
+
+    return values
+
+
+# Bump when FilterValueIndex behavior changes so Streamlit cache_resource rebuilds instances.
+_FILTER_VALUE_INDEX_IMPL_VERSION = 2
+
+
+class FilterValueIndex:
+    """
+    Lazy cache of distinct filter values keyed by ``(datasource_internal_name, field_name)``.
+
+    Values are aggregated across every Snowflake parquet chunk saved for the datasource,
+    so hundreds of worksheets sharing one datasource reuse the same lookup.
+    """
+
+    def __init__(self, catalog: dict[str, Any] | None):
+        self._catalog = catalog or {}
+        self._value_cache: dict[tuple[str, str], tuple[list[str], str | None]] = {}
+        self._datasource_meta = self._build_datasource_meta()
+
+    def _build_datasource_meta(self) -> dict[str, dict[str, Any]]:
+        meta: dict[str, dict[str, Any]] = {}
+        for datasource in self._catalog.get("datasources") or []:
+            internal_name = datasource.get("datasource_internal_name")
+            if not internal_name:
+                continue
+
+            queries = datasource.get("queries") or []
+            datasets = datasource.get("datasets") or []
+            parquet_files: list[Path] = []
+            columns_by_field: dict[str, set[str]] = {}
+            seen_files: set[str] = set()
+
+            for dataset in datasets:
+                for parquet_file in _iter_dataset_parquet_paths(dataset):
+                    file_key = str(parquet_file.resolve())
+                    if file_key in seen_files:
+                        continue
+                    seen_files.add(file_key)
+                    parquet_files.append(parquet_file)
+
+                for column in _resolve_dataset_columns(dataset, queries):
+                    for field_row in datasource.get("fields") or []:
+                        field_label = field_row.get("field_name")
+                        if not field_label:
+                            continue
+                        if _field_matches_catalog_field(column, field_row) or column == field_label:
+                            columns_by_field.setdefault(str(field_label), set()).add(column)
+                    columns_by_field.setdefault(column, set()).add(column)
+
+            meta[str(internal_name)] = {
+                "datasource_name": datasource.get("datasource_name"),
+                "fields": datasource.get("fields") or [],
+                "datasets": datasets,
+                "queries": queries,
+                "parquet_files": parquet_files,
+                "columns_by_field": columns_by_field,
+            }
+        return meta
+
+    def _field_known(self, meta: dict[str, Any], field_name: str) -> bool:
+        return any(
+            _field_matches_catalog_field(field_name, field_row)
+            for field_row in meta.get("fields") or []
+        )
+
+    def _preview_fallback_values(self, meta: dict[str, Any], field_name: str) -> set[str]:
+        values: set[str] = set()
+        candidate_columns = set(meta.get("columns_by_field", {}).get(field_name) or [])
+        candidate_columns.add(field_name)
+        for dataset in meta.get("datasets") or []:
+            for row in dataset.get("preview_rows") or []:
+                for column in candidate_columns:
+                    raw = row.get(column)
+                    if raw is None:
+                        continue
+                    text = str(raw).strip()
+                    if text:
+                        values.add(text)
+        return values
+
+    def get_values(
+        self,
+        datasource_internal_name: str,
+        field_name: str,
+        constraints: dict[str, list[str]] | None = None,
+    ) -> tuple[list[str], str | None]:
+        if constraints:
+            return self.get_values_with_constraints(
+                datasource_internal_name,
+                field_name,
+                constraints,
+            )
+
+        cache_key = (datasource_internal_name, field_name)
+        if cache_key in self._value_cache:
+            return self._value_cache[cache_key]
+
+        meta = self._datasource_meta.get(datasource_internal_name)
+        if not meta or not self._field_known(meta, field_name):
+            result: tuple[list[str], str | None] = ([], None)
+            self._value_cache[cache_key] = result
+            return result
+
+        candidate_columns = sorted(set(meta.get("columns_by_field", {}).get(field_name) or []) | {field_name})
+        value_source_dataset: str | None = None
+        for dataset in meta.get("datasets") or []:
+            value_source_dataset = (
+                dataset.get("dataset_name")
+                or dataset.get("dataset_original_name")
+                or dataset.get("dataset_id")
+                or dataset.get("relation_name")
+                or dataset.get("query_or_relation")
+                or meta.get("datasource_name")
+            )
+            if value_source_dataset is not None:
+                value_source_dataset = str(value_source_dataset).strip("[]")
+                break
+
+        values: set[str] = set()
+        parquet_files = meta.get("parquet_files") or []
+        for column in candidate_columns:
+            values.update(
+                _distinct_values_from_parquet_files(
+                    parquet_files,
+                    column,
+                    columns_by_field=meta.get("columns_by_field"),
+                )
+            )
+            if values:
+                break
+
+        if not values:
+            values.update(self._preview_fallback_values(meta, field_name))
+
+        result = (sorted(values), value_source_dataset)
+        self._value_cache[cache_key] = result
+        return result
+
+    def get_values_with_constraints(
+        self,
+        datasource_internal_name: str,
+        field_name: str,
+        constraints: dict[str, list[str]] | None = None,
+    ) -> tuple[list[str], str | None]:
+        normalized_constraints = {
+            key: [str(item) for item in values if str(item).strip()]
+            for key, values in (constraints or {}).items()
+            if values
+        }
+        cache_key = (
+            datasource_internal_name,
+            field_name,
+            tuple(sorted((key, tuple(sorted(values))) for key, values in normalized_constraints.items())),
+        )
+        if cache_key in self._value_cache:
+            return self._value_cache[cache_key]
+
+        meta = self._datasource_meta.get(datasource_internal_name)
+        if not meta or not self._field_known(meta, field_name):
+            result: tuple[list[str], str | None] = ([], None)
+            self._value_cache[cache_key] = result
+            return result
+
+        value_source_dataset: str | None = None
+        for dataset in meta.get("datasets") or []:
+            value_source_dataset = (
+                dataset.get("dataset_name")
+                or dataset.get("dataset_original_name")
+                or dataset.get("dataset_id")
+                or dataset.get("relation_name")
+                or dataset.get("query_or_relation")
+                or meta.get("datasource_name")
+            )
+            if value_source_dataset is not None:
+                value_source_dataset = str(value_source_dataset).strip("[]")
+                break
+
+        candidate_columns = sorted(set(meta.get("columns_by_field", {}).get(field_name) or []) | {field_name})
+        values: set[str] = set()
+        parquet_files = meta.get("parquet_files") or []
+        for column in candidate_columns:
+            values.update(
+                _distinct_values_from_parquet_files(
+                    parquet_files,
+                    column,
+                    normalized_constraints,
+                    columns_by_field=meta.get("columns_by_field"),
+                )
+            )
+            if values:
+                break
+
+        if not values and not normalized_constraints:
+            return self.get_values(datasource_internal_name, field_name)
+
+        result = (sorted(values), value_source_dataset)
+        self._value_cache[cache_key] = result
+        return result
+
+
+def build_filter_value_index(catalog: dict[str, Any] | None) -> FilterValueIndex:
+    return FilterValueIndex(catalog)
+
+
+def fetch_filter_values_for_field(
+    datasource_internal_name: str,
+    field_name: str,
+    datasource_catalog: dict[str, Any] | None,
+    *,
+    filter_value_index: FilterValueIndex | None = None,
+    constraints: dict[str, list[str]] | None = None,
+) -> tuple[list[str], str | None]:
+    """Load distinct filter values from all parquet chunks for the datasource in ``param``."""
+    if filter_value_index is not None:
+        if constraints:
+            return filter_value_index.get_values_with_constraints(
+                datasource_internal_name,
+                field_name,
+                constraints,
+            )
+        return filter_value_index.get_values(datasource_internal_name, field_name)
+    index = build_filter_value_index(datasource_catalog)
+    if constraints:
+        return index.get_values_with_constraints(
+            datasource_internal_name,
+            field_name,
+            constraints,
+        )
+    return index.get_values(datasource_internal_name, field_name)
+
+
+def _filter_scope_group(component: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(component.get("zone_name") or component.get("name") or ""),
+        str(component.get("datasource_internal_name") or ""),
+    )
+
+
+def _worksheet_context_constraints(
+    worksheet_defs: dict[str, dict[str, Any]],
+    applied_filters: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    constraints: dict[str, list[str]] = {}
+    for definition in worksheet_defs.values():
+        if not definition.get("is_context"):
+            continue
+        field_name = definition.get("field_name")
+        param = definition.get("param")
+        if not field_name or not param:
+            continue
+        if applied_filters.get(param):
+            constraints[str(field_name)] = list(applied_filters[param])
+            continue
+        default_member = definition.get("default_member")
+        if default_member is not None and str(default_member).strip() != "":
+            constraints[str(field_name)] = [str(default_member)]
+    return constraints
+
+
+def _default_filter_applied_values(
+    component: dict[str, Any],
+    filter_values: list[str],
+    worksheet_field_def: dict[str, Any] | None,
+) -> list[str]:
+    if not filter_values:
+        return []
+
+    render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
+    if render_as == "multiselect":
+        return list(filter_values)
+
+    default_member = (
+        worksheet_field_def.get("default_member")
+        if worksheet_field_def
+        else None
+    )
+    if default_member is not None and str(default_member).strip() != "":
+        default_text = str(default_member)
+        if default_text in filter_values:
+            return [default_text]
+
+    values_scope = str(component.get("values_scope") or "").lower()
+    if values_scope == "context" and default_member is not None and str(default_member).strip() != "":
+        return [str(default_member)]
+
+    return [filter_values[0]]
+
+
+def _normalize_applied_filter_values(
+    applied_values: list[str] | None,
+    filter_values: list[str],
+    component: dict[str, Any],
+    worksheet_field_def: dict[str, Any] | None,
+) -> list[str]:
+    allowed = set(filter_values)
+    cleaned = [value for value in (applied_values or []) if value in allowed]
+    if cleaned:
+        render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
+        if render_as == "multiselect" and len(cleaned) == len(filter_values):
+            return list(filter_values)
+        return cleaned
+    return _default_filter_applied_values(component, filter_values, worksheet_field_def)
+
+
+def resolve_dashboard_filter_values(
+    components: list[dict[str, Any]] | None,
+    *,
+    worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None = None,
+    filter_value_index: FilterValueIndex | None = None,
+    applied_filters: dict[str, list[str]] | None = None,
+) -> dict[str, list[str]]:
+    """
+    Resolve dashboard filter option lists and applied selections.
+
+    Honors device-layout ``values`` scope:
+
+    * ``database`` — all datasource values (after worksheet context filters)
+    * ``relevant`` — values constrained by other filters in the same zone/datasource
+    * ``context`` — same value resolution as database, with worksheet ``member`` defaults
+    """
+    worksheet_filter_index = worksheet_filter_index or {}
+    resolved_applied = dict(applied_filters or {})
+    filters = [
+        component
+        for component in components or []
+        if component.get("component_type") == "filter"
+    ]
+    if not filters or filter_value_index is None:
+        return resolved_applied
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for component in filters:
+        grouped.setdefault(_filter_scope_group(component), []).append(component)
+
+    for (zone_name, datasource), group_filters in grouped.items():
+        worksheet_defs = worksheet_filter_index.get(zone_name, {})
+        context_constraints = _worksheet_context_constraints(worksheet_defs, resolved_applied)
+        group_filters.sort(key=lambda item: int(item.get("order") or 0))
+        group_applied: dict[str, list[str]] = {}
+
+        for component in group_filters:
+            param = str(component.get("param") or "")
+            field_name = str(component.get("field_name") or "")
+            if not param or not field_name or not datasource:
+                component["filter_values"] = []
+                continue
+
+            values_scope = str(component.get("values_scope") or "database").lower()
+            worksheet_field_def = worksheet_defs.get(param)
+            query_constraints = dict(context_constraints)
+
+            if values_scope == "relevant":
+                for peer in group_filters:
+                    if peer is component:
+                        continue
+                    if str(peer.get("datasource_internal_name") or "") != datasource:
+                        continue
+                    peer_field = str(peer.get("field_name") or "")
+                    peer_param = str(peer.get("param") or "")
+                    if not peer_field or not peer_param:
+                        continue
+                    peer_applied = group_applied.get(peer_param) or resolved_applied.get(peer_param)
+                    if peer_applied:
+                        query_constraints[peer_field] = list(peer_applied)
+                        continue
+                    peer_render = peer.get("render_as") or infer_filter_render_as(peer.get("mode"))
+                    peer_values = peer.get("filter_values") or []
+                    if peer_render == "multiselect" and peer_values:
+                        query_constraints[peer_field] = list(peer_values)
+                        continue
+                    peer_def = worksheet_defs.get(peer_param)
+                    peer_default = peer_def.get("default_member") if peer_def else None
+                    if peer_default is not None and str(peer_default).strip() != "":
+                        query_constraints[peer_field] = [str(peer_default)]
+
+            filter_values, value_source_dataset = filter_value_index.get_values_with_constraints(
+                datasource,
+                field_name,
+                query_constraints,
+            )
+            component["filter_values"] = filter_values
+            if value_source_dataset:
+                component["value_source_dataset"] = value_source_dataset
+
+            applied_values = _normalize_applied_filter_values(
+                resolved_applied.get(param),
+                filter_values,
+                component,
+                worksheet_field_def,
+            )
+            component["applied_values"] = applied_values
+            group_applied[param] = applied_values
+            resolved_applied[param] = applied_values
+
+    return resolved_applied
+
+
+def annotate_filter_metadata(
+    components: list[dict[str, Any]] | None,
+    *,
+    quick_filter_names: dict[str, str] | None = None,
+    datasource_catalog: dict[str, Any] | None = None,
+    filter_value_index: FilterValueIndex | None = None,
+    worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None = None,
+    applied_filters: dict[str, list[str]] | None = None,
+) -> dict[str, list[str]]:
+    """Attach display labels, scoped filter values, and applied selections to filter components."""
+    quick_filter_names = quick_filter_names or {}
+    for component in components or []:
+        if component.get("component_type") != "filter":
+            continue
+
+        param = component.get("param") or ""
+        parsed = _parse_field_reference(param)
+        if parsed:
+            component.update(parsed)
+
+        display_name = quick_filter_names.get(param) or component.get("zone_name") or component.get("name")
+        if display_name:
+            component["display_name"] = str(display_name).strip()
+            component["name"] = component["display_name"]
+
+        mode = str(component.get("mode") or "dropdown")
+        component["render_as"] = infer_filter_render_as(mode)
+
+    return resolve_dashboard_filter_values(
+        components,
+        worksheet_filter_index=worksheet_filter_index,
+        filter_value_index=filter_value_index,
+        applied_filters=applied_filters,
+    )
 
 
 def save_workbook_parameters_csv(
@@ -1590,18 +2304,34 @@ def enrich_dashboard_layout_metadata(
     name_catalog: list[dict[str, Any]] | None = None,
     *,
     dashboard_names: set[str] | list[str] | None = None,
+    quick_filter_names: dict[str, str] | None = None,
+    datasource_catalog: dict[str, Any] | None = None,
+    filter_value_index: FilterValueIndex | None = None,
+    worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None = None,
+    applied_filters: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     components = dashboard.get("components") or []
     for component in components:
         normalize_formatted_text_component(component)
+    resolved_applied = applied_filters
     if components:
         annotate_text_layout_issues(components)
+        resolved_applied = annotate_filter_metadata(
+            components,
+            quick_filter_names=quick_filter_names,
+            datasource_catalog=datasource_catalog,
+            filter_value_index=filter_value_index,
+            worksheet_filter_index=worksheet_filter_index,
+            applied_filters=applied_filters,
+        )
         if name_catalog:
             annotate_button_navigation(
                 components,
                 name_catalog,
                 dashboard_names=dashboard_names,
             )
+    if resolved_applied is not None:
+        dashboard["applied_filters"] = resolved_applied
     return dashboard
 
 
@@ -1798,6 +2528,50 @@ def _try_extract_paramctrl_component(
     }
 
 
+def _try_extract_filter_component(
+    node: dict[str, Any],
+    parent: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    del parent
+    if node.get("tag") != "zone":
+        return None
+
+    attrs = node.get("attributes") or {}
+    if attrs.get("type-v2") != "filter":
+        return None
+    if not _has_layout_bounds(attrs):
+        return None
+
+    param = attrs.get("param")
+    parsed = _parse_field_reference(None if param is None else str(param))
+    mode = str(attrs.get("mode") or "dropdown")
+    zone_name = attrs.get("name")
+    fallback_name = (
+        parsed["field_name"]
+        if parsed
+        else (str(zone_name) if zone_name else (str(param) if param else "filter"))
+    )
+
+    return {
+        "component_type": "filter",
+        "name": str(zone_name or fallback_name),
+        "zone_name": None if zone_name is None else str(zone_name),
+        "found": True,
+        "xml": _extract_zone_bounds(attrs),
+        "param": None if param is None else str(param),
+        "mode": mode,
+        "values_scope": attrs.get("values"),
+        "show_all": attrs.get("show-all") == "true",
+        "show_apply": attrs.get("show-apply") == "true",
+        "show_filter_state": attrs.get("show-filter-state") == "true",
+        "zone_id": attrs.get("id"),
+        "datasource_internal_name": parsed["datasource_internal_name"] if parsed else None,
+        "field_name": parsed["field_name"] if parsed else None,
+        "field_token": parsed["field_token"] if parsed else None,
+        "render_as": infer_filter_render_as(mode),
+    }
+
+
 def _dashboard_component_extractors(
     known_viewpoints: set[str],
 ) -> tuple[Callable[..., dict[str, Any] | None], ...]:
@@ -1810,6 +2584,7 @@ def _dashboard_component_extractors(
     return (
         lambda node, parent: _try_extract_viewpoint_component(node, parent, known_viewpoints),
         _try_extract_paramctrl_component,
+        _try_extract_filter_component,
         _try_extract_formatted_text_component,
         _try_extract_bitmap_component,
         _try_extract_button_component,
@@ -1824,9 +2599,9 @@ def extract_ordered_dashboard_components(
     Walk the dashboard hierarchy in source JSON/XML document order and collect
     renderable components as they appear.
 
-    Component types currently extracted: viewpoint, paramctrl, formatted-text, bitmap, button.
-    New types are picked up in the same walk; they are never grouped or reordered
-    by type after collection.
+    Component types currently extracted in hierarchy walk order: viewpoint, paramctrl,
+    filter, formatted-text, bitmap, button. Each node is visited once in JSON document
+    order; the ``order`` field records that sequence for z-index stacking during render.
     """
     known_viewpoints = set(viewpoint_names)
     extractors = _dashboard_component_extractors(known_viewpoints)
@@ -2699,6 +3474,48 @@ def discover_workbook_xml_for_calibrated(calibrated_path: Path) -> Path | None:
     return twbs[0] if twbs else None
 
 
+def discover_datasource_catalog_file(calibrated_path: Path) -> Path | None:
+    calibrated_path = Path(calibrated_path)
+    sibling = calibrated_path.with_name(
+        calibrated_path.name.replace("_calibrated_layouts.json", "_datasource_catalog.json")
+    )
+    if sibling.exists():
+        return sibling
+    matches = sorted(calibrated_path.parent.glob("*_datasource_catalog.json"))
+    return matches[0] if matches else None
+
+
+def discover_worksheets_parsed_file(calibrated_path: Path) -> Path | None:
+    calibrated_path = Path(calibrated_path)
+    sibling = calibrated_path.with_name(
+        calibrated_path.name.replace("_calibrated_layouts.json", "_worksheets_parsed.json")
+    )
+    if sibling.exists():
+        return sibling
+    matches = sorted(calibrated_path.parent.glob("*_worksheets_parsed.json"))
+    return matches[0] if matches else None
+
+
+def load_dashboard_filter_context(
+    calibrated_path: Path,
+) -> tuple[dict[str, str], dict[str, Any] | None, Path | None, list[dict[str, Any]]]:
+    quick_filter_names: dict[str, str] = {}
+    datasource_catalog: dict[str, Any] | None = None
+    catalog_path: Path | None = None
+    worksheets: list[dict[str, Any]] = []
+
+    worksheets_path = discover_worksheets_parsed_file(calibrated_path)
+    if worksheets_path and worksheets_path.exists():
+        worksheets = json.loads(worksheets_path.read_text(encoding="utf-8"))
+        quick_filter_names = build_quick_filter_display_names(worksheets)
+
+    catalog_path = discover_datasource_catalog_file(calibrated_path)
+    if catalog_path and catalog_path.exists():
+        datasource_catalog = load_datasource_catalog(catalog_path)
+
+    return quick_filter_names, datasource_catalog, catalog_path, worksheets
+
+
 def rehydrate_calibrated_layouts(
     layouts: list[dict[str, Any]],
     calibrated_path: Path,
@@ -2780,7 +3597,10 @@ def dashboard_components_in_source_order(dashboard: dict[str, Any]) -> list[dict
     """Return components in stored JSON sequence; never regroup by type."""
     components = dashboard.get("components")
     if components:
-        return list(components)
+        return sorted(
+            list(components),
+            key=lambda item: int(item.get("order", 0)),
+        )
 
     return [
         {**vp, "component_type": "viewpoint", "order": idx}
@@ -3296,31 +4116,184 @@ def _render_paramctrl_control_html(
         members = component.get("members") or []
         aliases = component.get("aliases") or {}
         current_value = _strip_tableau_literal(component.get("current_value") or "")
+        trigger_text = caption
         if members:
             for member in members:
                 raw_value = _strip_tableau_literal(member.get("value"))
                 label = member.get("alias") or aliases.get(member.get("value") or "") or raw_value
-                selected = " selected" if raw_value == current_value else ""
+                if raw_value == current_value:
+                    trigger_text = str(label)
                 options.append(
-                    f'<option value="{html.escape(raw_value)}"{selected}>'
-                    f"{html.escape(str(label))}</option>"
+                    f'<button type="button" class="paramctrl-menu-option" '
+                    f'data-value="{html.escape(raw_value)}">'
+                    f"{html.escape(str(label))}</button>"
                 )
         elif aliases:
             for key, label in aliases.items():
                 raw_value = _strip_tableau_literal(key)
-                selected = " selected" if raw_value == current_value else ""
+                if raw_value == current_value:
+                    trigger_text = str(label)
                 options.append(
-                    f'<option value="{html.escape(raw_value)}"{selected}>'
-                    f"{html.escape(str(label))}</option>"
+                    f'<button type="button" class="paramctrl-menu-option" '
+                    f'data-value="{html.escape(raw_value)}">'
+                    f"{html.escape(str(label))}</button>"
                 )
         if not options:
-            options.append(f"<option selected>{caption}</option>")
+            options.append(f'<div class="filter-popover-empty">{html.escape(caption)}</div>')
         return (
-            f'<select class="paramctrl-select" data-param="{param}" aria-label="{caption}">'
-            f'{"".join(options)}</select>'
+            f'<div class="paramctrl-dropdown floating-menu-host" data-param="{param}">'
+            f'<button type="button" class="paramctrl-dropdown-trigger" aria-label="{caption}" '
+            f'aria-haspopup="listbox" aria-expanded="false">'
+            f'<span class="paramctrl-trigger-text">{html.escape(str(trigger_text))}</span>'
+            f'<span class="filter-trigger-caret" aria-hidden="true">▾</span>'
+            f"</button>"
+            f'<div class="paramctrl-menu-panel floating-menu-panel" hidden>'
+            f'<div class="filter-popover-options filter-menu-options">{"".join(options)}</div>'
+            f"</div>"
+            f"</div>"
         )
 
     return f'<div class="paramctrl-compact">{caption}</div>'
+
+
+def _render_filter_control_html(
+    component: dict[str, Any],
+    *,
+    caption: str,
+    param: str,
+    datasource: str,
+    field_name: str,
+) -> str:
+    render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
+    values = component.get("filter_values") or []
+    applied_values = component.get("applied_values") or []
+    if render_as == "multiselect" and values and not applied_values:
+        applied_values = list(values)
+    applied_json = html.escape(json.dumps(applied_values, ensure_ascii=False))
+    values_scope = html.escape(str(component.get("values_scope") or "database"))
+
+    data_attrs = (
+        f'data-param="{param}" '
+        f'data-datasource="{datasource}" '
+        f'data-field="{field_name}" '
+        f'data-values-scope="{values_scope}" '
+        f'data-applied-values="{applied_json}"'
+    )
+
+    if render_as == "multiselect":
+        applied_set = set(str(value) for value in applied_values)
+        checkbox_html: list[str] = []
+        for value in values:
+            escaped_value = html.escape(str(value))
+            checked = " checked" if not applied_set or str(value) in applied_set else ""
+            checkbox_html.append(
+                f'<label class="filter-popover-option">'
+                f'<input type="checkbox" class="filter-option-checkbox" '
+                f'value="{escaped_value}"{checked}>'
+                f"<span>{escaped_value}</span>"
+                f"</label>"
+            )
+        if not checkbox_html:
+            checkbox_html.append(
+                '<div class="filter-popover-empty">No values loaded</div>'
+            )
+        trigger_text = "(All)" if len(applied_values) >= len(values) and values else f"({len(applied_values)})"
+        return (
+            f'<div class="filter-checkdropdown floating-menu-host" {data_attrs} '
+            f'data-filter-mode="checkdropdown">'
+            f'<button type="button" class="filter-dropdown-trigger" '
+            f'aria-label="{caption}" aria-haspopup="listbox" aria-expanded="false">'
+            f'<span class="filter-trigger-text">{html.escape(trigger_text)}</span>'
+            f'<span class="filter-trigger-caret" aria-hidden="true">▾</span>'
+            f"</button>"
+            f'<div class="filter-popover-panel floating-menu-panel" hidden>'
+            f'<div class="filter-popover-options">{"".join(checkbox_html)}</div>'
+            f'<button type="button" class="filter-apply-btn">Apply</button>'
+            f"</div>"
+            f"</div>"
+        )
+
+    option_buttons: list[str] = []
+    selected_value = str(applied_values[0]) if applied_values else (str(values[0]) if values else "(All)")
+    for value in values:
+        escaped_value = html.escape(str(value))
+        selected_class = " is-selected" if str(value) == selected_value else ""
+        option_buttons.append(
+            f'<button type="button" class="filter-menu-option{selected_class}" data-value="{escaped_value}">'
+            f"{escaped_value}</button>"
+        )
+    if not option_buttons:
+        option_buttons.append('<div class="filter-popover-empty">No values loaded</div>')
+
+    first_value = html.escape(selected_value)
+    return (
+        f'<div class="filter-dropdown floating-menu-host" {data_attrs} data-filter-mode="dropdown">'
+        f'<button type="button" class="filter-dropdown-trigger" '
+        f'aria-label="{caption}" aria-haspopup="listbox" aria-expanded="false">'
+        f'<span class="filter-trigger-text">{first_value}</span>'
+        f'<span class="filter-trigger-caret" aria-hidden="true">▾</span>'
+        f"</button>"
+        f'<div class="filter-popover-panel floating-menu-panel" hidden>'
+        f'<div class="filter-popover-options filter-menu-options">{"".join(option_buttons)}</div>'
+        f"</div>"
+        f"</div>"
+    )
+
+
+def _render_filter_layer_html(
+    component: dict[str, Any],
+    *,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    z_index: int,
+) -> str:
+    caption = html.escape(
+        str(component.get("display_name") or component.get("name") or "Filter")
+    )
+    param = html.escape(str(component.get("param") or ""))
+    mode = html.escape(str(component.get("mode") or "dropdown"))
+    render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
+    datasource = html.escape(str(component.get("datasource_internal_name") or ""))
+    field_name = html.escape(str(component.get("field_name") or ""))
+
+    tooltip_bits = [caption, param]
+    if datasource:
+        tooltip_bits.append(datasource)
+    if field_name:
+        tooltip_bits.append(field_name)
+    tooltip_bits.append(f"mode: {mode}")
+    title_attr = html.escape(" | ".join(bit for bit in tooltip_bits if bit))
+
+    control_html = _render_filter_control_html(
+        component,
+        caption=caption,
+        param=param,
+        datasource=datasource,
+        field_name=field_name,
+    )
+    zone_classes = [
+        "filter-zone",
+        f"filter-{render_as}",
+        f"filter-mode-{mode}",
+    ]
+    body_html = (
+        f'<div class="filter-body">'
+        f'<div class="filter-label">{caption}</div>'
+        f'<div class="filter-control">{control_html}</div>'
+        f"</div>"
+    )
+    style = _positioned_zone_style(x, y, w, h, z_index)
+    class_attr = html.escape(" ".join(zone_classes))
+    zone_data_attrs = (
+        f'data-param="{param}" data-datasource="{datasource}" data-field="{field_name}"'
+    )
+    return f"""
+                <div class="{class_attr}" {zone_data_attrs} title="{title_attr}" style="{style}">
+                  {body_html}
+                </div>
+                """
 
 
 def _render_paramctrl_layer_html(
@@ -3413,6 +4386,7 @@ COMPONENT_LAYER_RENDERERS: dict[str, Callable[..., str]] = {
     "bitmap": _render_bitmap_layer_html,
     "button": _render_button_layer_html,
     "paramctrl": _render_paramctrl_layer_html,
+    "filter": _render_filter_layer_html,
 }
 
 
@@ -3459,7 +4433,7 @@ def render_dashboard_canvas(
     return component(html=dashboard_html, height=int(height), key=key, default=None)
 
 
-def _clicked_dashboard_name(event: Any, dashboard_names: list[str]) -> str | None:
+def _parse_canvas_event(event: Any) -> dict[str, Any] | None:
     if not event:
         return None
     payload: Any = event
@@ -3467,16 +4441,27 @@ def _clicked_dashboard_name(event: Any, dashboard_names: list[str]) -> str | Non
         try:
             payload = json.loads(payload)
         except json.JSONDecodeError:
-            payload = {"dashboard": payload}
-    if isinstance(payload, dict):
-        name = payload.get("dashboard") or payload.get("value")
-        if isinstance(name, dict):
-            name = name.get("dashboard")
-    else:
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _clicked_dashboard_name(event: Any, dashboard_names: list[str]) -> str | None:
+    payload = _parse_canvas_event(event)
+    if not payload:
         return None
+    name = payload.get("dashboard")
+    if isinstance(name, dict):
+        name = name.get("dashboard")
     if name in dashboard_names:
         return str(name)
     return None
+
+
+def _filter_apply_event(event: Any) -> dict[str, Any] | None:
+    payload = _parse_canvas_event(event)
+    if not payload or payload.get("type") != "filter_apply":
+        return None
+    return payload
 
 
 def render_dashboard_html(
@@ -3503,7 +4488,7 @@ def render_dashboard_html(
         y = int(component["actual_y"]) * scale
         w = max(int(component["actual_w"]) * scale, 1)
         h = max(int(component["actual_h"]) * scale, 1)
-        z_index = int(component.get("order", index)) + 1
+        z_index = layout_layer_z_index(component, index)
         layers_html.append(
             _render_component_layer_html(
                 component, x=x, y=y, w=w, h=h, z_index=z_index
@@ -3656,7 +4641,7 @@ def render_dashboard_html(
             border: 1px solid #7c3aed;
             background: rgba(124, 58, 237, 0.06);
             padding: 1px 2px;
-            overflow: hidden;
+            overflow: visible;
             cursor: default;
           }}
           .paramctrl-body {{
@@ -3773,8 +4758,195 @@ def render_dashboard_html(
           .bitmap-zone:hover,
           .button-zone:hover,
           .paramctrl-zone:hover,
+          .filter-zone:hover,
           .generic-zone:hover {{
             outline: 2px solid #111827;
+          }}
+          .filter-zone {{
+            position: absolute;
+            box-sizing: border-box;
+            border: 1px solid #0f766e;
+            background: rgba(15, 118, 110, 0.06);
+            padding: 1px 2px;
+            overflow: visible;
+            cursor: default;
+          }}
+          .filter-body {{
+            display: flex;
+            flex-direction: column;
+            width: 100%;
+            height: 100%;
+            min-width: 0;
+            min-height: 0;
+            gap: 2px;
+          }}
+          .filter-label {{
+            font-size: 10px;
+            line-height: 1.1;
+            color: #115e59;
+            font-weight: 600;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }}
+          .filter-control {{
+            display: flex;
+            flex: 1 1 auto;
+            min-width: 0;
+            min-height: 0;
+            gap: 4px;
+            align-items: stretch;
+            position: relative;
+          }}
+          .filter-select {{
+            flex: 1 1 auto;
+            width: 100%;
+            min-width: 0;
+            font-size: 10px;
+            border: 1px solid #94a3b8;
+            border-radius: 2px;
+            background: #ffffff;
+            color: #111827;
+          }}
+          .filter-dropdown-trigger {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            width: 100%;
+            height: 100%;
+            min-height: 18px;
+            padding: 1px 4px;
+            font-size: 10px;
+            border: 1px solid #94a3b8;
+            border-radius: 2px;
+            background: #ffffff;
+            color: #111827;
+            cursor: pointer;
+            text-align: left;
+            box-sizing: border-box;
+          }}
+          .filter-trigger-text {{
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1 1 auto;
+          }}
+          .filter-trigger-caret {{
+            flex: 0 0 auto;
+            margin-left: 4px;
+            color: #64748b;
+            font-size: 9px;
+          }}
+          .filter-popover-panel {{
+            position: absolute;
+            left: 0;
+            top: calc(100% + 2px);
+            min-width: 100%;
+            width: max(100%, 160px);
+            max-width: 280px;
+            display: flex;
+            flex-direction: column;
+            border: 1px solid #94a3b8;
+            border-radius: 4px;
+            background: #ffffff;
+            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.15);
+            padding: 6px;
+            gap: 6px;
+            box-sizing: border-box;
+          }}
+          .floating-menu-panel.is-floating {{
+            position: fixed;
+            z-index: 999999;
+          }}
+          .filter-menu-option,
+          .paramctrl-menu-option {{
+            display: block;
+            width: 100%;
+            text-align: left;
+            border: none;
+            background: transparent;
+            font-size: 11px;
+            line-height: 1.3;
+            padding: 4px 6px;
+            border-radius: 2px;
+            cursor: pointer;
+            color: #111827;
+          }}
+          .filter-menu-option:hover,
+          .paramctrl-menu-option:hover {{
+            background: #ecfdf5;
+          }}
+          .paramctrl-dropdown,
+          .filter-dropdown,
+          .filter-checkdropdown {{
+            position: relative;
+            flex: 1 1 auto;
+            width: 100%;
+            min-width: 0;
+            min-height: 0;
+            height: 100%;
+          }}
+          .paramctrl-dropdown-trigger {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            width: 100%;
+            height: 100%;
+            min-height: 18px;
+            padding: 1px 4px;
+            font-size: 10px;
+            border: 1px solid #c4b5fd;
+            border-radius: 2px;
+            background: #ffffff;
+            color: #1f2937;
+            cursor: pointer;
+            text-align: left;
+            box-sizing: border-box;
+          }}
+          .paramctrl-trigger-text {{
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            flex: 1 1 auto;
+          }}
+          .filter-popover-panel[hidden] {{
+            display: none !important;
+          }}
+          .filter-popover-options {{
+            overflow-y: auto;
+            max-height: 160px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+          }}
+          .filter-popover-option {{
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            line-height: 1.2;
+            cursor: pointer;
+            color: #111827;
+          }}
+          .filter-popover-option input {{
+            margin: 0;
+            flex: 0 0 auto;
+          }}
+          .filter-popover-empty {{
+            font-size: 11px;
+            color: #6b7280;
+            padding: 4px 2px;
+          }}
+          .filter-apply-btn {{
+            flex: 0 0 auto;
+            align-self: stretch;
+            font-size: 10px;
+            padding: 4px 6px;
+            border: 1px solid #0f766e;
+            border-radius: 2px;
+            background: #ecfdf5;
+            color: #115e59;
+            cursor: pointer;
           }}
         </style>
       </head>
@@ -3796,6 +4968,14 @@ def _component_preview_row(component: dict[str, Any]) -> dict[str, Any]:
         "button_type": component.get("button_type"),
         "param": component.get("param"),
         "mode": component.get("mode"),
+        "field_name": component.get("field_name"),
+        "datasource_internal_name": component.get("datasource_internal_name"),
+        "display_name": component.get("display_name"),
+        "filter_value_count": len(component.get("filter_values") or []),
+        "applied_value_count": len(component.get("applied_values") or []),
+        "values_scope": component.get("values_scope"),
+        "zone_name": component.get("zone_name"),
+        "value_source_dataset": component.get("value_source_dataset"),
         "column_name": component.get("column_name"),
         "param_domain_type": component.get("param_domain_type"),
         "render_as": component.get("render_as"),
@@ -3851,7 +5031,8 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
     st.title("Tableau Dashboard Layout Viewer")
     st.caption(
         "Renders calibrated dashboard layers in the same order as the source JSON. "
-        "Hover a sheet, text block, image, or button to see its name. "
+        "Dashboard filters load distinct values from Snowflake parquet extracts in the datasource catalog "
+        "(all chunks per datasource are combined once and cached). "
         "Mapped buttons navigate to the target dashboard."
     )
 
@@ -3866,6 +5047,15 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
         layouts = load_calibrated_layouts_file(path)
         return rehydrate_calibrated_layouts(layouts, Path(path))
 
+    @st.cache_resource
+    def _load_filter_value_index(
+        catalog_path: str,
+        catalog_mtime: float,
+        impl_version: int,
+    ) -> FilterValueIndex:
+        del catalog_mtime, impl_version
+        return build_filter_value_index(load_datasource_catalog(catalog_path))
+
     discovered = discover_calibrated_files(app_dir)
     if not discovered:
         st.error(
@@ -3874,19 +5064,27 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
         )
         st.stop()
 
-    default_path = discovered[0]
     active = load_active_workbook() or {}
     active_calibrated = Path(active["calibrated_path"]) if active.get("calibrated_path") else None
     if active_calibrated and active_calibrated.exists():
-        for candidate in discovered:
-            if candidate.resolve() == active_calibrated.resolve():
-                default_path = candidate
-                break
+        resolved_active = active_calibrated.resolve()
+        if resolved_active not in {path.resolve() for path in discovered}:
+            discovered = [active_calibrated, *discovered]
+
+    default_path = discovered[0]
+    if active_calibrated and active_calibrated.exists():
+        default_path = active_calibrated
     else:
         for candidate in discovered:
             if candidate.name.startswith("Travel"):
                 default_path = candidate
                 break
+
+    default_index = 0
+    for idx, candidate in enumerate(discovered):
+        if candidate.resolve() == Path(default_path).resolve():
+            default_index = idx
+            break
 
     with st.sidebar:
         st.header("Source")
@@ -3894,12 +5092,14 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             "Calibrated layouts file",
             options=discovered,
             format_func=lambda p: p.name,
-            index=discovered.index(default_path) if default_path in discovered else 0,
+            index=default_index,
         )
 
         calibrated_file = Path(calibrated_path)
         combined_file = discover_combined_dashboards_file(calibrated_file)
         xml_file = discover_workbook_xml_for_calibrated(calibrated_file)
+        quick_filter_names, datasource_catalog, catalog_path, worksheets = load_dashboard_filter_context(calibrated_file)
+        worksheet_filter_index = build_worksheet_filter_index(worksheets)
         layouts = _load_calibrated_layouts_cached(
             str(calibrated_file),
             calibrated_file.stat().st_mtime,
@@ -3923,11 +5123,41 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
 
         max_width = st.slider("Max canvas width (px)", min_value=600, max_value=1600, value=1200, step=50)
 
-    dashboard = enrich_dashboard_layout_metadata(
-        next(item for item in layouts if item["dashboard_name"] == selected_dashboard),
-        name_catalog,
-        dashboard_names=dashboard_names,
+        if catalog_path and catalog_path.exists() and datasource_catalog:
+            parsed_count = (datasource_catalog.get("summary") or {}).get(
+                "datasets_parsed_successfully", 0
+            )
+            st.caption(
+                f"Filter values: Snowflake parquet via `{catalog_path.name}` "
+                f"({parsed_count} dataset extract(s))."
+            )
+        elif catalog_path is None:
+            st.warning("No datasource catalog found beside this calibration file. Filter dropdowns will be empty.")
+
+    filter_value_index = (
+        _load_filter_value_index(
+            str(catalog_path),
+            catalog_path.stat().st_mtime,
+            _FILTER_VALUE_INDEX_IMPL_VERSION,
+        )
+        if catalog_path and catalog_path.exists() and datasource_catalog
+        else None
     )
+
+    with st.spinner("Loading dashboard layers and filter values..."):
+        applied_by_dashboard = st.session_state.setdefault("applied_dashboard_filters", {})
+        dashboard_applied = dict(applied_by_dashboard.get(selected_dashboard) or {})
+        dashboard = enrich_dashboard_layout_metadata(
+            next(item for item in layouts if item["dashboard_name"] == selected_dashboard),
+            name_catalog,
+            dashboard_names=dashboard_names,
+            quick_filter_names=quick_filter_names,
+            datasource_catalog=datasource_catalog,
+            filter_value_index=filter_value_index,
+            worksheet_filter_index=worksheet_filter_index,
+            applied_filters=dashboard_applied,
+        )
+        applied_by_dashboard[selected_dashboard] = dict(dashboard.get("applied_filters") or dashboard_applied)
     size = dashboard["dashboard_size_pixels"]
     components = dashboard_components_in_source_order(dashboard)
     type_counts = Counter(item.get("component_type") or "unknown" for item in components)
@@ -3948,20 +5178,20 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
     ]
     calibration = dashboard.get("calibration", {})
 
-    metric_cols = st.columns(8)
+    metric_cols = st.columns(9)
     metric_cols[0].metric("Dashboard width", f"{size['w']} px")
     metric_cols[1].metric("Dashboard height", f"{size['h']} px")
     metric_cols[2].metric("Viewpoints", type_counts.get("viewpoint", 0))
     metric_cols[3].metric("Parameters", type_counts.get("paramctrl", 0))
-    metric_cols[4].metric("Text blocks", type_counts.get("formatted-text", 0))
-    metric_cols[5].metric("Bitmaps", type_counts.get("bitmap", 0))
-    metric_cols[6].metric("Buttons", type_counts.get("button", 0))
-    metric_cols[7].metric("Calibration sheet", calibration.get("reference_viewpoint", "—"))
+    metric_cols[4].metric("Filters", type_counts.get("filter", 0))
+    metric_cols[5].metric("Text blocks", type_counts.get("formatted-text", 0))
+    metric_cols[6].metric("Bitmaps", type_counts.get("bitmap", 0))
+    metric_cols[7].metric("Buttons", type_counts.get("button", 0))
+    metric_cols[8].metric("Calibration sheet", calibration.get("reference_viewpoint", "—"))
 
     st.markdown(
-        "Layers render in source JSON order. Click a mapped navigation button to switch dashboards. "
-        "Parameter sliders and dropdowns render on the canvas at their layout coordinates. "
-        "Later objects appear above earlier ones when overlapping."
+        "Layers render in strict source JSON order for labels and control chrome. "
+        "Open dropdown menus float above all layers without changing each filter's layout position."
     )
 
     if overflow_text:
@@ -3980,6 +5210,18 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             f"(≥{FORMATTED_TEXT_SCROLL_MIN_CHARS} characters, clipping, and overlap)."
         )
 
+    empty_filters = [
+        item
+        for item in components
+        if item.get("component_type") == "filter" and not (item.get("filter_values") or [])
+    ]
+    if empty_filters:
+        st.warning(
+            f"{len(empty_filters)} filter(s) have no values loaded. "
+            "Re-upload the workbook so dataset extraction and calibration use the same session folder, "
+            "with Snowflake parquet extracts present in the datasource catalog."
+        )
+
     dashboard_html = render_dashboard_html(dashboard, max_canvas_width=max_width)
     canvas_height = int(round(int(size["h"]) * min(max_width / int(size["w"]), 1.0))) + 20
 
@@ -3988,6 +5230,24 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
         height=canvas_height,
         key=f"dashboard-canvas::{selected_dashboard}",
     )
+    filter_event = _filter_apply_event(nav_event)
+    if filter_event:
+        event_ts = filter_event.get("ts")
+        last_ts = st.session_state.get("last_filter_apply_ts")
+        if event_ts and event_ts != last_ts:
+            applied_by_dashboard = st.session_state.setdefault("applied_dashboard_filters", {})
+            dashboard_applied = applied_by_dashboard.setdefault(selected_dashboard, {})
+            dashboard_applied[filter_event.get("param") or ""] = filter_event.get("values") or []
+            st.session_state["filter_processing"] = {
+                "param": filter_event.get("param"),
+                "field": filter_event.get("field"),
+                "datasource": filter_event.get("datasource"),
+                "values": filter_event.get("values") or [],
+                "dashboard": selected_dashboard,
+            }
+            st.session_state["last_filter_apply_ts"] = event_ts
+            st.rerun()
+
     clicked_dashboard = _clicked_dashboard_name(nav_event, dashboard_names)
     if clicked_dashboard and clicked_dashboard != selected_dashboard:
         st.session_state.pending_dashboard = clicked_dashboard
