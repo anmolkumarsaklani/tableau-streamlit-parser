@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from xml.etree import ElementTree as ET
 
 from json_utils import dumps_json_safe, sanitize_for_json
@@ -195,3 +196,134 @@ def load_worksheet_summary(parsed_json_path: str | Path, tags_csv_path: str | Pa
     summary["parsed_json_path"] = str(parsed_json_path)
     summary["tags_csv_path"] = str(tags_csv_path)
     return summary
+
+
+_FIELD_REF_RE = re.compile(r"^\[(?P<datasource>[^\]]+)\]\.\[(?P<field>[^\]]+)\]$")
+_NONE_FIELD_RE = re.compile(r"^none:(?P<name>[^:]+):")
+
+
+def _strip_tableau_literal(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        return text[1:-1]
+    return text
+
+
+def parse_worksheet_filter_column(column: str | None) -> dict[str, str] | None:
+    """Parse worksheet ``filter/@column`` into datasource and field parts."""
+    if not column:
+        return None
+    match = _FIELD_REF_RE.match(str(column).strip())
+    if not match:
+        return None
+    field_token = match.group("field")
+    none_match = _NONE_FIELD_RE.match(field_token)
+    field_name = none_match.group("name") if none_match else field_token.strip("[]")
+    param = str(column).strip()
+    return {
+        "param": param,
+        "datasource_internal_name": match.group("datasource"),
+        "field_token": field_token,
+        "field_name": field_name,
+    }
+
+
+def extract_worksheet_filter_definitions(
+    worksheets: list[dict[str, Any]] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Extract ``<filter>`` definitions from parsed worksheet JSON keyed by worksheet name.
+
+    Each definition includes ``is_context`` (sheet-level context filter) and
+    ``default_member`` (Tableau launch default from ``groupfilter/@member``).
+    """
+    by_worksheet: dict[str, list[dict[str, Any]]] = {}
+    for worksheet in worksheets or []:
+        worksheet_name = str(worksheet.get("worksheet_name") or "").strip()
+        if not worksheet_name:
+            continue
+        definitions: list[dict[str, Any]] = []
+        for node in _iter_worksheet_nodes(worksheet.get("hierarchy") or {}):
+            if node.get("tag") != "filter":
+                continue
+            attrs = node.get("attributes") or {}
+            parsed = parse_worksheet_filter_column(attrs.get("column"))
+            if not parsed:
+                continue
+            default_member: str | None = None
+            group_function: str | None = None
+            for child in node.get("children") or []:
+                if child.get("tag") != "groupfilter":
+                    continue
+                group_attrs = child.get("attributes") or {}
+                group_function = str(group_attrs.get("function") or "") or None
+                if group_attrs.get("member") is not None:
+                    default_member = _strip_tableau_literal(group_attrs.get("member"))
+                break
+            definitions.append(
+                {
+                    **parsed,
+                    "is_context": str(attrs.get("context") or "").lower() == "true",
+                    "default_member": default_member,
+                    "group_function": group_function,
+                    "filter_class": attrs.get("class"),
+                    "filter_group": attrs.get("filter-group"),
+                }
+            )
+        if definitions:
+            by_worksheet[worksheet_name] = definitions
+    return by_worksheet
+
+
+def build_worksheet_filter_index(
+    worksheets: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Map ``worksheet_name -> {param: filter_definition}`` for dashboard filter zones."""
+    index: dict[str, dict[str, dict[str, Any]]] = {}
+    for worksheet_name, definitions in extract_worksheet_filter_definitions(worksheets).items():
+        index[worksheet_name] = {item["param"]: item for item in definitions}
+    return index
+
+
+def _iter_worksheet_nodes(node: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    yield node
+    for child in node.get("children") or []:
+        if isinstance(child, dict):
+            yield from _iter_worksheet_nodes(child)
+
+
+def build_quick_filter_display_names(worksheets: list[dict[str, Any]] | None) -> dict[str, str]:
+    """
+    Map Tableau field references like
+    ``[sqlproxy.id].[none:DEPARTMENT:nk]`` to quick-filter display titles from
+    worksheet ``style-rule`` nodes where ``element='quick-filter'``.
+    """
+    mapping: dict[str, str] = {}
+    for worksheet in worksheets or []:
+        hierarchy = worksheet.get("hierarchy") or {}
+        for node in _iter_worksheet_nodes(hierarchy):
+            if node.get("tag") != "style-rule":
+                continue
+            attrs = node.get("attributes") or {}
+            if attrs.get("element") != "quick-filter":
+                continue
+            for child in node.get("children") or []:
+                if child.get("tag") != "format":
+                    continue
+                fmt_attrs = child.get("attributes") or {}
+                field_ref = fmt_attrs.get("field")
+                if not field_ref:
+                    continue
+                title = str(fmt_attrs.get("value") or "").strip()
+                if not title:
+                    for sub in _iter_worksheet_nodes(child):
+                        if sub.get("tag") == "run":
+                            run_text = str(sub.get("text") or "").strip()
+                            if run_text:
+                                title = run_text
+                                break
+                if title:
+                    mapping[str(field_ref)] = title
+    return mapping

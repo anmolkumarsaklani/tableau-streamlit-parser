@@ -121,7 +121,7 @@ def ingest_uploaded_workbook(upload) -> dict[str, Any]:
     if suffix not in {".twb", ".twbx", ".xml"}:
         raise ValueError("Please upload a .twb or .twbx file.")
 
-    log_status("Creating a timestamped workbook session folder...")
+    log_status("Preparing workbook session folder (reuses the same folder on re-upload)...")
     stem = safe_workbook_stem(original_name)
     session_dir = new_workbook_session_dir(stem)
 

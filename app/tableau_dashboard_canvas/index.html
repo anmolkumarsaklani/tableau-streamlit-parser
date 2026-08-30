@@ -33,7 +33,239 @@
         });
       }
 
+      var activeFloatingMenu = null;
+      var lastFrameHeight = 0;
+
+      function syncFrameHeight(preferredHeight) {
+        const parsed = Number(preferredHeight);
+        const height = Number.isFinite(parsed) && parsed > 0
+          ? Math.round(parsed)
+          : 100;
+        if (height === lastFrameHeight) {
+          return;
+        }
+        lastFrameHeight = height;
+        setFrameHeight(height);
+      }
+
+      function closeFloatingMenu() {
+        if (!activeFloatingMenu) {
+          return;
+        }
+        const state = activeFloatingMenu;
+        const panel = state.panel;
+        const trigger = state.trigger;
+        panel.hidden = true;
+        panel.classList.remove("is-floating");
+        panel.style.position = "";
+        panel.style.left = "";
+        panel.style.top = "";
+        panel.style.width = "";
+        panel.style.minWidth = "";
+        panel.style.maxWidth = "";
+        panel.style.zIndex = "";
+        if (state.host && panel.parentNode !== state.host) {
+          state.host.appendChild(panel);
+        }
+        if (trigger) {
+          trigger.setAttribute("aria-expanded", "false");
+        }
+        activeFloatingMenu = null;
+      }
+
+      function openFloatingMenu(host, trigger, panel) {
+        closeFloatingMenu();
+        const rect = trigger.getBoundingClientRect();
+        document.body.appendChild(panel);
+        panel.hidden = false;
+        panel.classList.add("is-floating");
+        panel.style.position = "fixed";
+        panel.style.left = Math.round(rect.left) + "px";
+        panel.style.top = Math.round(rect.bottom + 2) + "px";
+        panel.style.minWidth = Math.round(rect.width) + "px";
+        panel.style.width = "max(" + Math.round(rect.width) + "px, 160px)";
+        panel.style.maxWidth = "280px";
+        panel.style.zIndex = "999999";
+        trigger.setAttribute("aria-expanded", "true");
+        activeFloatingMenu = { host: host, trigger: trigger, panel: panel };
+      }
+
+      function updateFilterTriggerText(host, selectedValues) {
+        const triggerText = host.querySelector(".filter-trigger-text");
+        if (!triggerText) {
+          return;
+        }
+        if (host.classList.contains("filter-checkdropdown")) {
+          const total = host.querySelectorAll(".filter-option-checkbox").length;
+          if (!selectedValues.length || selectedValues.length >= total) {
+            triggerText.textContent = "(All)";
+          } else {
+            triggerText.textContent = "(" + selectedValues.length + ")";
+          }
+          return;
+        }
+        triggerText.textContent = selectedValues[0] || "(All)";
+      }
+
+      function readAppliedFilterValues(wrapper) {
+        const param = wrapper.getAttribute("data-param") || "";
+        const storageKey = "dashboard-filter:" + param;
+        let saved = null;
+        try {
+          saved = JSON.parse(sessionStorage.getItem(storageKey));
+        } catch (error) {
+          saved = null;
+        }
+        if (Array.isArray(saved)) {
+          return saved;
+        }
+        try {
+          saved = JSON.parse(wrapper.getAttribute("data-applied-values") || "[]");
+        } catch (error) {
+          saved = [];
+        }
+        return Array.isArray(saved) ? saved : [];
+      }
+
+      function restoreFilterSelections(wrapper) {
+        const saved = readAppliedFilterValues(wrapper);
+        const checkboxes = wrapper.querySelectorAll(".filter-option-checkbox");
+        if (checkboxes.length) {
+          const savedSet = new Set(saved);
+          const useAll = saved.length === 0 || saved.length >= checkboxes.length;
+          checkboxes.forEach(function (checkbox) {
+            checkbox.checked = useAll || savedSet.has(checkbox.value);
+          });
+          const selected = [];
+          checkboxes.forEach(function (checkbox) {
+            if (checkbox.checked) {
+              selected.push(checkbox.value);
+            }
+          });
+          updateFilterTriggerText(wrapper, selected);
+          return;
+        }
+        updateFilterTriggerText(wrapper, saved);
+      }
+
+      function emitFilterApply(host, selectedValues) {
+        const param = host.getAttribute("data-param") || "";
+        const storageKey = "dashboard-filter:" + param;
+        sessionStorage.setItem(storageKey, JSON.stringify(selectedValues));
+        updateFilterTriggerText(host, selectedValues);
+        setComponentValue({
+          type: "filter_apply",
+          param: param,
+          datasource: host.getAttribute("data-datasource") || "",
+          field: host.getAttribute("data-field") || "",
+          mode: host.getAttribute("data-filter-mode") || "dropdown",
+          values: selectedValues,
+          ts: Date.now(),
+        });
+      }
+
+      function initFloatingMenus() {
+        document.querySelectorAll(".floating-menu-host").forEach(function (host) {
+          const trigger = host.querySelector(
+            ".filter-dropdown-trigger, .paramctrl-dropdown-trigger"
+          );
+          const panel = host.querySelector(
+            ".filter-popover-panel, .paramctrl-menu-panel"
+          );
+          if (!trigger || !panel) {
+            return;
+          }
+
+          if (host.classList.contains("filter-checkdropdown") || host.classList.contains("filter-dropdown")) {
+            restoreFilterSelections(host);
+          }
+
+          trigger.addEventListener("click", function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (activeFloatingMenu && activeFloatingMenu.panel === panel) {
+              closeFloatingMenu();
+              return;
+            }
+            openFloatingMenu(host, trigger, panel);
+          });
+
+          panel.addEventListener("click", function (event) {
+            event.stopPropagation();
+          });
+
+          host.querySelectorAll(".filter-menu-option").forEach(function (button) {
+            button.addEventListener("click", function (event) {
+              event.preventDefault();
+              event.stopPropagation();
+              const value = button.getAttribute("data-value") || button.textContent || "";
+              const triggerText = host.querySelector(
+                ".filter-trigger-text, .paramctrl-trigger-text"
+              );
+              if (triggerText) {
+                triggerText.textContent = value;
+              }
+              closeFloatingMenu();
+              if (host.classList.contains("filter-dropdown")) {
+                emitFilterApply(host, [value]);
+              }
+            });
+          });
+
+          host.querySelectorAll(".paramctrl-menu-option").forEach(function (button) {
+            button.addEventListener("click", function (event) {
+              event.preventDefault();
+              event.stopPropagation();
+              const value = button.getAttribute("data-value") || button.textContent || "";
+              const triggerText = host.querySelector(".paramctrl-trigger-text");
+              if (triggerText) {
+                triggerText.textContent = button.textContent || value;
+              }
+              closeFloatingMenu();
+            });
+          });
+
+          const applyButton = host.querySelector(".filter-apply-btn");
+          if (applyButton) {
+            applyButton.addEventListener("click", function (event) {
+              event.preventDefault();
+              event.stopPropagation();
+
+              const selected = [];
+              host.querySelectorAll(".filter-option-checkbox:checked").forEach(function (checkbox) {
+                selected.push(checkbox.value);
+              });
+
+              closeFloatingMenu();
+              emitFilterApply(host, selected);
+            });
+          }
+        });
+      }
+
+      function initFilterControls() {
+        initFloatingMenus();
+      }
+
+      function initParamControls() {
+        document.querySelectorAll(".paramctrl-slider").forEach(function (slider) {
+          slider.disabled = false;
+          const zone = slider.closest(".paramctrl-zone");
+          const readout = zone
+            ? zone.querySelector(".paramctrl-slider-readout")
+            : null;
+          const syncReadout = function () {
+            if (readout) {
+              readout.textContent = slider.value;
+            }
+          };
+          slider.addEventListener("input", syncReadout);
+          syncReadout();
+        });
+      }
+
       function applyDashboardHtml(html) {
+        closeFloatingMenu();
         const root = document.getElementById("root");
         const parsed = new DOMParser().parseFromString(html || "", "text/html");
 
@@ -51,27 +283,7 @@
           root.appendChild(document.importNode(node, true));
         });
         initParamControls();
-      }
-
-      function initParamControls() {
-        document.querySelectorAll(".paramctrl-select").forEach(function (select) {
-          select.disabled = false;
-        });
-
-        document.querySelectorAll(".paramctrl-slider").forEach(function (slider) {
-          slider.disabled = false;
-          const zone = slider.closest(".paramctrl-zone");
-          const readout = zone
-            ? zone.querySelector(".paramctrl-slider-readout")
-            : null;
-          const syncReadout = function () {
-            if (readout) {
-              readout.textContent = slider.value;
-            }
-          };
-          slider.addEventListener("input", syncReadout);
-          syncReadout();
-        });
+        initFilterControls();
       }
 
       function onRender(event) {
@@ -81,8 +293,7 @@
         }
         const args = data.args || {};
         applyDashboardHtml(args.html || "");
-        const height = Number(args.height || document.body.scrollHeight || 100);
-        setFrameHeight(height);
+        syncFrameHeight(args.height);
       }
 
       document.addEventListener("DOMContentLoaded", function () {
@@ -100,9 +311,18 @@
           });
         });
 
+        document.addEventListener("click", function (event) {
+          if (
+            activeFloatingMenu &&
+            !event.target.closest(".floating-menu-panel.is-floating") &&
+            !event.target.closest(".filter-dropdown-trigger, .paramctrl-dropdown-trigger")
+          ) {
+            closeFloatingMenu();
+          }
+        });
+
         window.addEventListener("message", onRender);
         sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-        setFrameHeight(100);
       });
     </script>
   </head>
