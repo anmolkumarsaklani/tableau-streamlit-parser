@@ -1267,6 +1267,14 @@ code {
   min-height: 96px;
 }
 
+.inspect-user-intent {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #7ae2bc;
+  white-space: pre-wrap;
+}
+
 .inspect-prompt-editor.prompt-updated {
   box-shadow: 0 0 0 2px rgba(155, 231, 222, 0.45);
 }

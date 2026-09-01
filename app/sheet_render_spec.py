@@ -8,6 +8,7 @@ slices, shelves, marks/panes, calculated fields, and dashboard filter/parameter 
 from __future__ import annotations
 
 import json
+import html as html_module
 import os
 import re
 import textwrap
@@ -26,11 +27,16 @@ STUDIO_RENDER_FUNCTION_CONTRACT = textwrap.dedent(
     - `container` is the embedded viewpoint slot; render charts with `(container or st).plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})`.
     - Viewpoint slots are small fixed rectangles — charts must fill the slot with minimal whitespace:
       `fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), autosize=True)` and keep legends compact inside the plot area.
+    - **Viewport contract (strict):** read calibrated pixel size from `sheet_spec["viewport"]` (`width_px`, `height_px`).
+      All output must fit inside that box — never use `100vh`, `100vw`, or fixed sizes larger than the viewport.
+      Use `fit_figure_to_viewport(fig, sheet_spec)` before `plotly_chart`; for HTML/text use `width:100%; height:100%` only.
+    - **Zoom modes:** `entire-view` → lock to viewport width and height (no scroll; content scales to fit).
+      `fit-width` → width matches the viewpoint slot; height follows content; vertical scroll appears when content exceeds slot height.
     - `data` is the primary pandas DataFrame (sheet/context filters already applied).
     - `filters` uses parquet field-name keys with str or list[str] values.
-    - Skip filtering only for the no-op sentinel `__ALL_VALUES__` (shown in UI as "(All values)").
-    - A literal dataset member whose value is the string `All` is a normal filter value — do not treat it as no-op.
-    - Prefer `apply_field_filters(df, filters)` when available; it handles the sentinel correctly.
+    - Skip filtering for the no-op sentinel `__ALL_VALUES__` (UI label `(All values)`).
+    - When a filter list includes Tableau wildcard member `All`, selecting All/(All values) filters to rows where that column equals `All` (rollup bucket), not “every distinct value”.
+    - Prefer `apply_field_filters(df, filters)` when available in the preview namespace.
     - `parameters` holds dashboard parameter values keyed by Tableau param/column names.
     - `sheet_spec` is the enriched sheet metadata dict from the parser.
     - Return None; produce chart output via container/st side effects only.
@@ -660,6 +666,246 @@ def filter_dashboard_bindings_for_sheet(
     )
 
 
+def _attach_filter_values_to_bindings(
+    enriched: dict[str, Any],
+    *,
+    dashboard_name: str,
+    combined_dashboards: list[dict[str, Any]] | None,
+    datasource_catalog: dict[str, Any] | None,
+    filter_value_index: Any | None,
+    worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None,
+) -> None:
+    """Attach live dashboard filter value lists to active bindings for wildcard resolution."""
+    bindings = enriched.get("active_dashboard_filter_bindings") or []
+    if not bindings or not combined_dashboards:
+        return
+    dashboard = next(
+        (item for item in combined_dashboards if item.get("dashboard_name") == dashboard_name),
+        None,
+    )
+    if not dashboard:
+        return
+    try:
+        from parse_tableau_pipeline import (
+            annotate_filter_metadata,
+            build_dashboard_layout_tree,
+            dashboard_components_in_source_order,
+        )
+    except Exception:
+        return
+
+    layout = build_dashboard_layout_tree(dashboard)
+    filter_components = [
+        dict(component)
+        for component in dashboard_components_in_source_order(layout)
+        if component.get("component_type") == "filter"
+    ]
+    binding_params = {str(binding.get("param") or "") for binding in bindings}
+    scoped = [
+        component
+        for component in filter_components
+        if str(component.get("param") or "") in binding_params
+    ]
+    if scoped and filter_value_index is not None:
+        annotate_filter_metadata(
+            scoped,
+            datasource_catalog=datasource_catalog,
+            filter_value_index=filter_value_index,
+            worksheet_filter_index=worksheet_filter_index,
+        )
+    values_by_param = {
+        str(component.get("param") or ""): list(component.get("filter_values") or [])
+        for component in scoped
+    }
+    for binding in bindings:
+        param = str(binding.get("param") or "")
+        if param and values_by_param.get(param):
+            binding["filter_values"] = values_by_param[param]
+
+
+_VIEWPORT_UNIT_RE = re.compile(r"100\s*v[hw]", re.IGNORECASE)
+
+
+def _viewport_int(value: Any) -> int:
+    try:
+        return max(int(round(float(str(value).strip()))), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def sheet_zoom_type(sheet_spec: dict[str, Any] | None) -> str:
+    """Return normalized Tableau zoom type for the active dashboard placement."""
+    spec = sheet_spec or {}
+    placement = spec.get("active_placement") or {}
+    zoom = placement.get("zoom") or {}
+    viewport = spec.get("viewport") or {}
+    zoom_type = str(
+        zoom.get("type") or zoom.get("zoom_type") or viewport.get("zoom_type") or "entire-view"
+    ).lower()
+    return "fit-width" if zoom_type == "fit-width" else "entire-view"
+
+
+def is_fit_width_view(sheet_spec: dict[str, Any] | None) -> bool:
+    return sheet_zoom_type(sheet_spec) == "fit-width"
+
+
+def resolve_sheet_viewport(sheet_spec: dict[str, Any] | None) -> dict[str, Any]:
+    """Return calibrated viewpoint pixel size and tableau layout bounds for the active placement."""
+    spec = sheet_spec or {}
+    placement = spec.get("active_placement") or {}
+    layout_bounds = placement.get("layout_bounds") or {}
+    viewport = dict(spec.get("viewport") or {})
+    dashboard_calibration = spec.get("dashboard_calibration") or {}
+
+    tableau_w = _viewport_int(
+        viewport.get("tableau_w") or layout_bounds.get("w") or placement.get("tableau_w")
+    )
+    tableau_h = _viewport_int(
+        viewport.get("tableau_h") or layout_bounds.get("h") or placement.get("tableau_h")
+    )
+    width_px = _viewport_int(viewport.get("width_px") or placement.get("actual_w"))
+    height_px = _viewport_int(viewport.get("height_px") or placement.get("actual_h"))
+
+    if not width_px and tableau_w:
+        factor_x = dashboard_calibration.get("factor_x")
+        if factor_x:
+            width_px = _viewport_int(tableau_w * float(factor_x))
+    if not height_px and tableau_h:
+        factor_y = dashboard_calibration.get("factor_y")
+        if factor_y:
+            height_px = _viewport_int(tableau_h * float(factor_y))
+
+    zoom = placement.get("zoom") or {}
+    zoom_mode = sheet_zoom_type(spec)
+    return sanitize_for_json(
+        {
+            "width_px": width_px,
+            "height_px": height_px,
+            "tableau_w": tableau_w,
+            "tableau_h": tableau_h,
+            "zoom_type": zoom_mode,
+            "zoom_mode": zoom_mode,
+            "fit_content": zoom.get("fit_content"),
+            "scroll_vertical": zoom_mode == "fit-width",
+            "lock_height": zoom_mode != "fit-width",
+        }
+    )
+
+
+def attach_viewport_metadata(
+    enriched: dict[str, Any],
+    *,
+    dashboard_name: str,
+    workbook_dir: Path | str | None = None,
+    stem: str | None = None,
+) -> None:
+    """Merge calibrated layout pixel bounds onto the enriched sheet spec."""
+    sheet_name = str(enriched.get("sheet_name") or "")
+    placement = dict(enriched.get("active_placement") or {})
+    width_px = 0
+    height_px = 0
+
+    if workbook_dir and stem:
+        try:
+            from sheet_inspect_service import resolve_workbook_artifact
+
+            cal_path = resolve_workbook_artifact(Path(workbook_dir), stem, "calibrated_layouts.json")
+            if cal_path is not None and cal_path.exists():
+                layouts = json.loads(cal_path.read_text(encoding="utf-8"))
+                dashboard = next(
+                    (item for item in layouts if item.get("dashboard_name") == dashboard_name),
+                    None,
+                )
+                if dashboard:
+                    enriched["dashboard_calibration"] = dashboard.get("calibration") or {}
+                    for component in dashboard.get("components") or []:
+                        if (
+                            component.get("component_type") == "viewpoint"
+                            and str(component.get("name") or "") == sheet_name
+                        ):
+                            width_px = _viewport_int(component.get("actual_w"))
+                            height_px = _viewport_int(component.get("actual_h"))
+                            placement["actual_x"] = component.get("actual_x")
+                            placement["actual_y"] = component.get("actual_y")
+                            placement["actual_w"] = width_px
+                            placement["actual_h"] = height_px
+                            xml_bounds = component.get("xml") or {}
+                            placement["tableau_w"] = _viewport_int(xml_bounds.get("w"))
+                            placement["tableau_h"] = _viewport_int(xml_bounds.get("h"))
+                            break
+        except Exception:
+            pass
+
+    enriched["active_placement"] = placement
+    enriched["viewport"] = resolve_sheet_viewport({**enriched, "active_placement": placement})
+
+
+def sanitize_html_for_viewport(html: str) -> str:
+    """Replace viewport-relative CSS units that break inside embedded slots."""
+    return _VIEWPORT_UNIT_RE.sub("100%", str(html or ""))
+
+
+def wrap_sheet_preview_html(html: str, sheet_spec: dict[str, Any]) -> str:
+    """Wrap rendered sheet HTML in a size-constrained root matching the calibrated viewpoint."""
+    vp = resolve_sheet_viewport(sheet_spec)
+    zoom_mode = str(vp.get("zoom_mode") or sheet_zoom_type(sheet_spec))
+    is_fit_width = zoom_mode == "fit-width"
+    wrapper_class = "sheet-preview-fit-width" if is_fit_width else "sheet-preview-entire-view"
+    width_px = _viewport_int(vp.get("width_px"))
+    height_px = _viewport_int(vp.get("height_px"))
+    styles = ["box-sizing:border-box", "position:relative", "margin:0", "padding:0"]
+    styles.append("width:100%")
+    if width_px:
+        styles.append(f"max-width:{width_px}px")
+    if is_fit_width:
+        styles.extend(
+            [
+                "min-height:0",
+                "height:auto",
+                "max-height:none",
+                "overflow-x:hidden",
+                "overflow-y:visible",
+            ]
+        )
+    else:
+        styles.append("overflow:hidden")
+        if height_px:
+            styles.append(f"height:{height_px}px")
+            styles.append("max-height:100%")
+        else:
+            styles.append("height:100%")
+    style_attr = ";".join(styles)
+    data_attrs = f" data-zoom-mode='{html_module.escape(zoom_mode)}'"
+    if width_px or height_px:
+        data_attrs += f" data-viewport-w='{width_px}' data-viewport-h='{height_px}'"
+    body = sanitize_html_for_viewport(html)
+    return (
+        f"<div class='sheet-preview-root {wrapper_class}' style='{style_attr}'{data_attrs}>"
+        f"{body}"
+        f"</div>"
+    )
+
+
+def fit_figure_to_viewport(figure: Any, sheet_spec: dict[str, Any] | None = None) -> Any:
+    """Tighten a Plotly figure to the calibrated viewpoint pixel bounds."""
+    vp = resolve_sheet_viewport(sheet_spec or {})
+    zoom_mode = str(vp.get("zoom_mode") or sheet_zoom_type(sheet_spec))
+    is_fit_width = zoom_mode == "fit-width"
+    layout_updates: dict[str, Any] = {
+        "margin": dict(l=0, r=0, t=0, b=0),
+        "autosize": True,
+    }
+    width_px = _viewport_int(vp.get("width_px"))
+    height_px = _viewport_int(vp.get("height_px"))
+    if width_px:
+        layout_updates["width"] = width_px
+    if not is_fit_width and height_px:
+        layout_updates["height"] = height_px
+    if hasattr(figure, "update_layout"):
+        figure.update_layout(**layout_updates)
+    return figure
+
+
 def build_sheet_data_points_preview(
     spec: dict[str, Any],
     *,
@@ -765,8 +1011,11 @@ def enrich_sheet_spec_for_inspect(
     worksheets_parsed: list[dict[str, Any]] | None = None,
     worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None = None,
     filter_group_index: dict[str, set[str]] | None = None,
+    workbook_dir: Path | str | None = None,
+    stem: str | None = None,
 ) -> dict[str, Any]:
     enriched = sanitize_for_json(dict(sheet_spec))
+    enriched["dashboard_name"] = dashboard_name
     attach_runtime_dataset_metadata(enriched, datasource_catalog)
     if worksheet_filter_index is None or filter_group_index is None:
         try:
@@ -793,6 +1042,12 @@ def enrich_sheet_spec_for_inspect(
         worksheet_filter_index=worksheet_filter_index,
         filter_group_index=filter_group_index,
     )
+    if not enriched.get("active_dashboard_filter_bindings"):
+        enriched["active_dashboard_filter_bindings"] = [
+            binding
+            for binding in enriched.get("dashboard_filter_bindings") or []
+            if binding.get("dashboard_name") == dashboard_name
+        ]
     enriched["active_dashboard_parameter_bindings"] = [
         binding
         for binding in enriched.get("dashboard_parameter_bindings") or []
@@ -807,6 +1062,7 @@ def enrich_sheet_spec_for_inspect(
         {},
     )
     enriched["active_placement"] = placement
+    enriched["dashboard_name"] = dashboard_name
     enriched["field_token_index"] = build_field_token_index(enriched)
     annotate_spec_field_semantics(enriched)
     from sheet_inspect_service import build_sheet_dataset_starters, build_sheet_filter_initial_values
@@ -828,10 +1084,24 @@ def enrich_sheet_spec_for_inspect(
         filter_value_index=filter_value_index,
         worksheet_filter_index=worksheet_filter_index,
     )
+    _attach_filter_values_to_bindings(
+        enriched,
+        dashboard_name=dashboard_name,
+        combined_dashboards=combined_dashboards,
+        datasource_catalog=datasource_catalog,
+        filter_value_index=filter_value_index,
+        worksheet_filter_index=worksheet_filter_index,
+    )
     enriched["data_points_preview"] = build_sheet_data_points_preview(
         enriched,
         dashboard_name=dashboard_name,
         dataset_starters=enriched["dataset_starters"],
+    )
+    attach_viewport_metadata(
+        enriched,
+        dashboard_name=dashboard_name,
+        workbook_dir=workbook_dir,
+        stem=stem,
     )
     enriched["render_prompt"] = format_sheet_render_prompt(enriched)
     return enriched
@@ -1388,11 +1658,30 @@ def format_sheet_render_prompt(spec: dict[str, Any], *, strict: bool = False) ->
     for placement in placements:
         bounds = placement.get("layout_bounds") or {}
         zoom = placement.get("zoom") or {}
+        viewport = spec.get("viewport") or {}
         lines.extend(
             [
                 f"- Dashboard: {placement.get('dashboard_name')}",
                 f"  - Viewpoint: {placement.get('viewpoint_name')}",
                 f"  - Bounds: x={bounds.get('x')} y={bounds.get('y')} w={bounds.get('w')} h={bounds.get('h')}",
+            ]
+        )
+        if (
+            placement.get("dashboard_name") == spec.get("dashboard_name")
+            and viewport.get("width_px")
+            and viewport.get("height_px")
+        ):
+            scroll_note = (
+                "vertical scroll when content exceeds slot height"
+                if viewport.get("zoom_mode") == "fit-width"
+                else "fit both axes inside slot (no scroll)"
+            )
+            lines.append(
+                f"  - Calibrated viewport: {viewport.get('width_px')}px × {viewport.get('height_px')}px "
+                f"({viewport.get('zoom_mode')}: {scroll_note}; use fit_figure_to_viewport; never 100vh/100vw)."
+            )
+        lines.extend(
+            [
                 f"  - Zoom type: {zoom.get('type')}",
                 f"  - Render rules: {json.dumps({k: zoom.get(k) for k in ('width_mode','height_mode','scrollbars','fit_content','text_align','auto_column_width') if zoom.get(k) is not None}, ensure_ascii=False)}",
             ]
@@ -1665,6 +1954,10 @@ def format_sheet_render_prompt(spec: dict[str, Any], *, strict: bool = False) ->
             "- `data` is pre-filtered for sheet/context filters only; apply dashboard `filters` in render_sheet.",
             "- Use parsed parquet_column / source_column values — never raw tokens like none:DATA_TYP:nk.",
             "- Render charts with Plotly via `(container or st).plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})`.",
+            "- Call `fit_figure_to_viewport(fig, sheet_spec)` before plotly_chart; content must fit `sheet_spec['viewport']` pixel bounds.",
+            "- `entire-view`: lock chart/HTML to viewport width and height (no scroll).",
+            "- `fit-width`: match viewport width; allow taller content; parent slot scrolls vertically when needed.",
+            "- Never use CSS `100vh`/`100vw` or pixel sizes larger than the viewport; use `width:100%; height:100%` for entire-view HTML only.",
             "- Fill the calibrated viewpoint slot: `fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), autosize=True)`; avoid large titles/legends that add empty padding.",
             "- Do not use `st.dataframe` as the primary sheet view unless the worksheet is a text/table sheet.",
             "- Define `render_sheet(...)`; preview passes the same object for `container` and `st` when container is used.",
@@ -1727,11 +2020,13 @@ def generate_render_prompt_via_zllama(
     enriched_spec: dict[str, Any],
     base_prompt: str,
     view_description: str | None = None,
+    priority_directive: str | None = None,
     env_path: str | Path | None = None,
 ) -> tuple[str, str, str | None]:
     """Use ZLLAMA to synthesize a strict render prompt. Returns (prompt, source, warning)."""
     strict_reference = build_strict_render_prompt(enriched_spec)
     local_fallback = prepend_view_description_to_prompt(strict_reference, view_description)
+    directive = str(priority_directive or "").strip() or str(view_description or "").strip()
     data_points = dict(enriched_spec.get("data_points_preview") or {})
     starters = dict(data_points.get("dataset_starters") or {})
     starter_datasets = dict(starters.get("datasets") or {})
@@ -1739,17 +2034,26 @@ def generate_render_prompt_via_zllama(
         if meta.get("sample_rows"):
             meta["sample_rows"] = compact_spec_sample_rows(meta.get("sample_rows"))
     data_points["dataset_starters"] = {**starters, "datasets": starter_datasets}
+    primary_block = (
+        textwrap.dedent(
+            f"""
+            ## PRIMARY USER DIRECTIVES (highest priority — override conflicting parser metadata)
+            {directive}
+            """
+        ).strip()
+        if directive
+        else "PRIMARY USER DIRECTIVES: (none provided)"
+    )
     user_prompt = textwrap.dedent(
         f"""
         Create the final Tableau sheet render prompt for Streamlit code generation.
 
-        Optional user view description (prioritize when chart type/layout choices are ambiguous):
-        {str(view_description or "").strip() or "(none)"}
+        {primary_block}
 
         Initial template prompt from the workbook parser:
         {base_prompt.strip()}
 
-        Strict structured reference prompt (must preserve every constraint, field semantics, and filter rule):
+        Strict structured reference prompt (preserve constraints unless PRIMARY directives conflict):
         {strict_reference}
 
         Sheet data points JSON:
@@ -1757,12 +2061,12 @@ def generate_render_prompt_via_zllama(
 
         Requirements for your output:
         - Output ONLY the final render prompt text (markdown), no code fences.
+        - PRIMARY USER DIRECTIVES take precedence over parser metadata when they conflict.
         - Preserve strict filter order, field_semantics_index rules, and action-field handling.
         - Fields named `Action (...)` are Tableau actions — never treat them as pandas columns.
         - Include parquet columns, dataset_starters sample rows, dashboard filter bindings, zoom rules, and Python output requirements.
         - Include the filter initial values section (sheet-level pre-applied filters, dashboard filter defaults, parameter defaults) with datasource attribution.
         - Document that runtime `filters` uses field-name keys with str or list[str] values (not Tableau param names).
-        - Integrate the optional user view description when provided.
         - Include the mandatory Streamlit integration contract verbatim in the Python output requirements section.
         """
     ).strip()

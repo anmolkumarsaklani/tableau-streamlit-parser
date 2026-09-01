@@ -95,6 +95,12 @@ def is_dashboard_filter_no_op(value: Any) -> bool:
     return text in {"", DASHBOARD_FILTER_ALL_VALUES}
 
 
+def tableau_wildcard_member(filter_values: list[str] | None) -> str | None:
+    """Tableau often uses a literal 'All' member as the show-everything wildcard in filter lists."""
+    values = [str(value) for value in (filter_values or []) if value is not None]
+    return "All" if "All" in values else None
+
+
 def dashboard_filter_option_label(value: Any) -> str:
     if is_dashboard_filter_no_op(value):
         return DASHBOARD_FILTER_ALL_VALUES_LABEL

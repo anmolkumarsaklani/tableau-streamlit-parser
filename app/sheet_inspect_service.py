@@ -23,6 +23,7 @@ from json_utils import (
     is_dashboard_filter_no_op,
     normalize_dashboard_filter_applied_values,
     sanitize_for_json,
+    tableau_wildcard_member,
 )
 
 _SHEET_KEY_SEP = "::"
@@ -477,21 +478,12 @@ def build_sheet_parameter_controls(
 
 def augment_initial_render_prompt(prompt: str, view_description: str | None) -> str:
     """Prepend optional user view context for the first LLM generation attempt."""
-    from sheet_render_spec import STUDIO_RENDER_FUNCTION_CONTRACT
+    from sheet_inspect_agents import build_priority_codegen_prompt
 
-    text = str(view_description or "").strip()
-    sections = [STUDIO_RENDER_FUNCTION_CONTRACT, prompt]
-    if text:
-        sections.insert(
-            0,
-            textwrap.dedent(
-                f"""
-                Additional user context for this view (use this to optimize chart rendering on the first attempt):
-                {text}
-                """
-            ).strip(),
-        )
-    return "\n\n---\n\n".join(sections)
+    return build_priority_codegen_prompt(
+        compact_directive=str(view_description or "").strip() or None,
+        technical_prompt=prompt,
+    )
 
 
 def build_inspect_context(
@@ -509,6 +501,8 @@ def build_inspect_context(
     applied_filters: dict[str, list[str]] | None = None,
     applied_parameters: dict[str, Any] | None = None,
     prompt_override: str | None = None,
+    workbook_dir: Path | str | None = None,
+    stem: str | None = None,
 ) -> dict[str, Any]:
     sheet_spec = get_sheet_spec(sheet_package, sheet_name)
     if sheet_spec is None:
@@ -524,6 +518,8 @@ def build_inspect_context(
         combined_dashboards=combined_dashboards,
         worksheets_parsed=worksheets_parsed,
         worksheet_filter_index=worksheet_filter_index,
+        workbook_dir=workbook_dir,
+        stem=stem,
     )
 
     session_key = sheet_session_key(dashboard_name, sheet_name)
@@ -560,6 +556,9 @@ def build_inspect_context(
             "base_prompt": base_prompt,
             "prompt": prompt,
             "view_description": session.get("view_description") or "",
+            "user_directive": session.get("user_directive") or "",
+            "refine_directive": session.get("refine_directive") or "",
+            "agent_notes": session.get("agent_notes") or [],
             "generated_code": code,
             "iteration": session.get("iteration") or 0,
             "accepted": bool(session.get("accepted")),
@@ -567,6 +566,7 @@ def build_inspect_context(
             "filter_controls": filter_controls,
             "parameter_controls": parameter_controls,
             "placement": placement,
+            "viewport": enriched_spec.get("viewport") or {},
             "preview_error": session.get("preview_error"),
             "preview_html": session.get("preview_html"),
         }
@@ -576,12 +576,25 @@ def build_inspect_context(
 class _StreamlitCapture:
     """Minimal Streamlit-like API that collects HTML for preview."""
 
-    def __init__(self, *, fill_viewport: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fill_viewport: bool = False,
+        viewport_width: int = 0,
+        viewport_height: int = 0,
+        sheet_spec: dict[str, Any] | None = None,
+    ) -> None:
         self.parts: list[str] = []
         self.fill_viewport = fill_viewport
+        self.viewport_width = max(int(viewport_width or 0), 0)
+        self.viewport_height = max(int(viewport_height or 0), 0)
+        self.sheet_spec = sheet_spec or {}
 
     def _append(self, body: str) -> None:
-        self.parts.append(str(body))
+        from sheet_render_spec import sanitize_html_for_viewport
+
+        text = sanitize_html_for_viewport(str(body))
+        self.parts.append(text)
 
     def markdown(self, text: str, unsafe_allow_html: bool = False) -> None:
         if unsafe_allow_html:
@@ -654,7 +667,15 @@ class _StreamlitCapture:
         return ""
 
     def _tighten_plotly_figure(self, figure: Any) -> None:
-        if not self.fill_viewport or not hasattr(figure, "update_layout"):
+        if not hasattr(figure, "update_layout"):
+            return
+        from sheet_render_spec import fit_figure_to_viewport, is_fit_width_view
+
+        if self.fill_viewport or self.viewport_width or self.viewport_height:
+            fit_figure_to_viewport(figure, self.sheet_spec)
+            return
+        if is_fit_width_view(self.sheet_spec) and self.viewport_width:
+            fit_figure_to_viewport(figure, self.sheet_spec)
             return
         figure.update_layout(
             margin=dict(l=0, r=0, t=0, b=0),
@@ -801,10 +822,20 @@ def _build_preview_namespace(
         "applied_filters": applied_filters or {},
         "applied_parameters": applied_parameters or {},
         "apply_field_filters": apply_field_filters_to_dataframe,
+        "apply_field_filters_to_dataframe": apply_field_filters_to_dataframe,
         "sheet_spec": sheet_spec,
         "st": st_capture,
         "html": "",
     }
+    try:
+        from sheet_render_spec import fit_figure_to_viewport, resolve_sheet_viewport, sheet_zoom_type
+
+        namespace["fit_figure_to_viewport"] = fit_figure_to_viewport
+        namespace["resolve_sheet_viewport"] = resolve_sheet_viewport
+        namespace["sheet_zoom_type"] = sheet_zoom_type
+        namespace["viewport"] = resolve_sheet_viewport(sheet_spec)
+    except Exception:
+        pass
     try:
         import numpy as np
 
@@ -938,21 +969,31 @@ def _strip_code_fences(code: str) -> str:
 def normalize_render_filters(
     sheet_spec: dict[str, Any],
     applied_filters: dict[str, list[str]] | None,
+    *,
+    dashboard_name: str | None = None,
 ) -> dict[str, Any]:
     """Map dashboard filter params to parquet field names for render_sheet(filters=...)."""
     applied = applied_filters or {}
-    bindings = (
-        sheet_spec.get("active_dashboard_filter_bindings")
-        or sheet_spec.get("dashboard_filter_bindings")
-        or []
-    )
+    bindings = sheet_spec.get("active_dashboard_filter_bindings")
+    if not bindings:
+        bindings = [
+            binding
+            for binding in (sheet_spec.get("dashboard_filter_bindings") or [])
+            if not dashboard_name or binding.get("dashboard_name") == dashboard_name
+        ]
     normalized: dict[str, Any] = {}
     for binding in bindings:
         param = str(binding.get("param") or "")
         field_name = str(binding.get("field_name") or "")
-        if not param or not field_name or param not in applied:
+        if not field_name:
             continue
-        raw_values = applied[param]
+        raw_values: Any = None
+        if param and param in applied:
+            raw_values = applied[param]
+        elif field_name in applied:
+            raw_values = applied[field_name]
+        else:
+            continue
         if not isinstance(raw_values, list):
             raw_values = [raw_values]
         cleaned = [
@@ -961,6 +1002,10 @@ def normalize_render_filters(
             if value is not None and str(value).strip() and not is_dashboard_filter_no_op(value)
         ]
         if not cleaned:
+            if all(is_dashboard_filter_no_op(value) for value in raw_values):
+                wildcard = tableau_wildcard_member(binding.get("filter_values"))
+                if wildcard:
+                    normalized[field_name] = wildcard
             continue
         normalized[field_name] = cleaned[0] if len(cleaned) == 1 else cleaned
     return normalized
@@ -1195,7 +1240,23 @@ def execute_sheet_preview(
     if not code.strip():
         return {"html": "", "error": "No generated code to preview."}
 
-    normalized_filters = RenderFilters(normalize_render_filters(sheet_spec, applied_filters))
+    from sheet_render_spec import resolve_sheet_viewport, wrap_sheet_preview_html, is_fit_width_view
+
+    viewport = resolve_sheet_viewport(sheet_spec)
+    viewport_width = int(viewport.get("width_px") or 0)
+    viewport_height = int(viewport.get("height_px") or 0)
+    fill_viewport = (
+        viewport_width > 0
+        and (is_fit_width_view(sheet_spec) or viewport_height > 0)
+    )
+
+    normalized_filters = RenderFilters(
+        normalize_render_filters(
+            sheet_spec,
+            applied_filters,
+            dashboard_name=str(sheet_spec.get("dashboard_name") or ""),
+        )
+    )
     datasets = load_sheet_dataset_dict(sheet_spec, datasource_catalog)
     data = datasets.get("data")
     if data is None and datasets:
@@ -1204,7 +1265,12 @@ def execute_sheet_preview(
         import pandas as pd
 
         data = pd.DataFrame()
-    st_capture = _StreamlitCapture(fill_viewport=fill_viewport)
+    st_capture = _StreamlitCapture(
+        fill_viewport=fill_viewport,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        sheet_spec=sheet_spec,
+    )
     namespace = _build_preview_namespace(
         data=data,
         datasets=datasets,
@@ -1261,13 +1327,70 @@ def execute_sheet_preview(
         zoom = (placement.get("zoom") or {})
         if zoom:
             break
-    wrapper_class = "sheet-preview-fit-width" if zoom.get("type") == "fit-width" else "sheet-preview-entire-view"
-    wrapped = (
-        f"<div class='sheet-preview-root {wrapper_class}'>"
-        f"{result_html}"
-        f"</div>"
+    wrapped = wrap_sheet_preview_html(result_html, sheet_spec)
+    return {"html": wrapped, "error": None, "viewport": viewport}
+
+
+def execute_sheet_preview_with_repair(
+    code: str,
+    *,
+    sheet_spec: dict[str, Any],
+    datasource_catalog: dict[str, Any] | None,
+    applied_filters: dict[str, list[str]] | None = None,
+    applied_parameters: dict[str, Any] | None = None,
+    fill_viewport: bool = False,
+    max_repairs: int = 1,
+    env_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run preview; on failure invoke repair agent and retry up to max_repairs times."""
+    from sheet_inspect_agents import repair_code_from_preview_error
+
+    current_code = _strip_code_fences(code)
+    preview = execute_sheet_preview(
+        current_code,
+        sheet_spec=sheet_spec,
+        datasource_catalog=datasource_catalog,
+        applied_filters=applied_filters,
+        applied_parameters=applied_parameters,
+        fill_viewport=fill_viewport,
     )
-    return {"html": wrapped, "error": None}
+    repair_attempts = 0
+    agent_notes: list[str] = []
+
+    while preview.get("error") and current_code and repair_attempts < max_repairs:
+        agent_notes.append(f"Preview failed: {preview['error']}")
+        repaired = repair_code_from_preview_error(
+            error_message=str(preview.get("error") or ""),
+            code=current_code,
+            sheet_spec=sheet_spec,
+            env_path=env_path,
+        )
+        if not repaired or repaired.strip() == current_code.strip():
+            agent_notes.append("Repair agent could not produce a new fix.")
+            break
+        repair_attempts += 1
+        current_code = _strip_code_fences(repaired)
+        agent_notes.append(f"Repair agent attempt {repair_attempts}: regenerating view.")
+        preview = execute_sheet_preview(
+            current_code,
+            sheet_spec=sheet_spec,
+            datasource_catalog=datasource_catalog,
+            applied_filters=applied_filters,
+            applied_parameters=applied_parameters,
+            fill_viewport=fill_viewport,
+        )
+
+    result = dict(preview)
+    result["generated_code"] = current_code if current_code else code
+    result["repair_attempts"] = repair_attempts
+    result["agent_notes"] = agent_notes
+    if repair_attempts and not preview.get("error"):
+        result["agent_note"] = f"Repair agent fixed the view after {repair_attempts} attempt(s)."
+    elif repair_attempts and preview.get("error"):
+        result["agent_note"] = (
+            f"Repair agent tried {repair_attempts} time(s); preview still failing."
+        )
+    return result
 
 
 def refine_sheet_code_via_zllama(
@@ -1276,50 +1399,24 @@ def refine_sheet_code_via_zllama(
     current_code: str,
     feedback: str,
     env_path: str | Path | None = None,
-) -> str:
-    from sheet_render_spec import STUDIO_RENDER_FUNCTION_CONTRACT, compact_spec_sample_rows, generate_sheet_code_via_zllama
+) -> tuple[str, str | None]:
+    from sheet_inspect_agents import build_priority_refine_prompt, interpret_refine_directive
+    from sheet_render_spec import STUDIO_RENDER_FUNCTION_CONTRACT, generate_sheet_code_via_zllama
 
-    compact_spec = sanitize_for_json(dict(sheet_spec))
-    starters = compact_spec.get("dataset_starters") or {}
-    datasets = starters.get("datasets") or {}
-    for meta in datasets.values():
-        if meta.get("sample_rows"):
-            meta["sample_rows"] = compact_spec_sample_rows(meta.get("sample_rows"))
-    compact_spec["dataset_starters"] = {**starters, "datasets": datasets}
-
-    prompt = textwrap.dedent(
-        f"""
-        Revise the generated Streamlit worksheet render code based on user feedback.
-
-        User feedback:
-        {feedback.strip()}
-
-        Sheet specification JSON:
-        {dumps_json_safe(compact_spec, indent=2)}
-
-        Notes:
-        - Use parquet column names from runtime_datasets.preview_columns / resolved_fields.parquet_column.
-        - Use field_token_index and field_semantics_index — never raw tokens like none:FIELD:nk.
-        - Fields named `Action (...)` are Tableau actions (apply_pandas_filter=false) — never use as DataFrame columns.
-        - Render charts with (container or st).plotly_chart(fig, use_container_width=True).
-        - Dashboard `filters` keys are field names (DEPARTMENT), not Tableau params; values may be str or list[str].
-        - Skip only the no-op sentinel `__ALL_VALUES__` (`(All values)` in UI); literal dataset value `All` is a normal filter.
-        - Prefer `apply_field_filters(df, filters)` when available in the preview namespace.
-        - `data` has sheet-level filters only; apply dashboard filters inside render_sheet.
-
-        {STUDIO_RENDER_FUNCTION_CONTRACT}
-
-        Current generated code:
-        {_strip_code_fences(current_code)}
-
-        Requirements:
-        - Keep the exact render_sheet(container, data, filters, parameters, st, sheet_spec) signature.
-        - Use only fields/datasources from the sheet specification.
-        - Apply filters/parameters before aggregation exactly as specified.
-        - Output only Python code.
-        """
-    ).strip()
-    return generate_sheet_code_via_zllama(prompt, env_path=env_path)
+    compact_directive = interpret_refine_directive(
+        feedback,
+        sheet_spec=sheet_spec,
+        current_code=current_code,
+        env_path=env_path,
+    )
+    prompt = build_priority_refine_prompt(
+        compact_directive=compact_directive or feedback.strip(),
+        current_code=current_code,
+        sheet_spec=sheet_spec,
+        contract=STUDIO_RENDER_FUNCTION_CONTRACT,
+    )
+    code = generate_sheet_code_via_zllama(prompt, env_path=env_path)
+    return code, compact_directive
 
 
 def accept_sheet_view(
@@ -1393,6 +1490,8 @@ def render_accepted_sheet_html(
         datasource_catalog=datasource_catalog,
         combined_dashboards=combined or [],
         worksheets_parsed=worksheets,
+        workbook_dir=workbook_dir,
+        stem=stem,
     )
     preview = execute_sheet_preview(
         code_path.read_text(encoding="utf-8"),
@@ -1400,7 +1499,6 @@ def render_accepted_sheet_html(
         datasource_catalog=datasource_catalog,
         applied_filters=applied_filters,
         applied_parameters=applied_parameters,
-        fill_viewport=True,
     )
     if preview.get("error"):
         return f"<div class='sheet-render-error'>{html.escape(str(preview['error']))}</div>"

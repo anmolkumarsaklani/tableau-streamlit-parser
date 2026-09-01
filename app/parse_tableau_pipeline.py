@@ -2370,11 +2370,16 @@ def enrich_dashboard_with_accepted_sheet_views(
         if not accepted_html:
             continue
         component["accepted_sheet_html"] = accepted_html
+        zoom_type = "entire-view"
         for placement in component.get("dashboard_placements") or []:
-            zoom_type = ((placement.get("zoom") or {}).get("type") or "entire-view").lower()
-            if zoom_type == "fit-width":
-                component["accepted_sheet_scroll"] = True
-                break
+            if placement.get("dashboard_name") != dashboard_name:
+                continue
+            placement_zoom = str((placement.get("zoom") or {}).get("type") or "entire-view").lower()
+            zoom_type = placement_zoom
+            break
+        component["accepted_sheet_zoom"] = zoom_type
+        if zoom_type == "fit-width":
+            component["accepted_sheet_scroll"] = True
 
 
 def enrich_dashboard_layout_metadata(
@@ -3955,9 +3960,13 @@ def _render_viewpoint_layer_html(
     style = _positioned_zone_style(x, y, w, h, z_index)
     accepted_html = component.get("accepted_sheet_html")
     if accepted_html:
-        overflow = "auto" if component.get("accepted_sheet_scroll") else "hidden"
+        zoom_type = str(component.get("accepted_sheet_zoom") or "entire-view").lower()
+        is_fit_width = zoom_type == "fit-width"
+        overflow = "auto" if is_fit_width or component.get("accepted_sheet_scroll") else "hidden"
+        compact_class = " viewpoint-slot-compact" if h < 40 and not is_fit_width else ""
+        zoom_class = " viewpoint-zoom-fit-width" if is_fit_width else " viewpoint-zoom-entire-view"
         return f"""
-                <div class="viewpoint-zone viewpoint-zone-rendered" title="{name}" style="{style}; overflow:{overflow};">
+                <div class="viewpoint-zone viewpoint-zone-rendered{compact_class}{zoom_class}" title="{name}" style="{style}; overflow:{overflow};">
                   <div class="viewpoint-sheet-content">
                     {accepted_html}
                   </div>
@@ -4745,24 +4754,78 @@ def render_dashboard_html(
             overflow: hidden;
             box-sizing: border-box;
           }}
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content {{
+            contain: layout size;
+          }}
+          .viewpoint-zoom-fit-width .viewpoint-sheet-content {{
+            contain: layout;
+            height: auto;
+            min-height: 100%;
+            overflow: visible;
+          }}
           .viewpoint-sheet-content .sheet-preview-root {{
             width: 100%;
-            height: 100%;
-            min-height: 100%;
             margin: 0;
             padding: 0;
+            box-sizing: border-box;
           }}
-          .viewpoint-sheet-content .js-plotly-plot,
-          .viewpoint-sheet-content .plot-container,
-          .viewpoint-sheet-content .svg-container,
-          .viewpoint-sheet-content .main-svg {{
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content .sheet-preview-root {{
+            height: 100%;
+            min-height: 0;
+            max-width: 100%;
+            max-height: 100%;
+            overflow: hidden;
+          }}
+          .viewpoint-zoom-fit-width .viewpoint-sheet-content .sheet-preview-root {{
+            height: auto;
+            min-height: 0;
+            max-width: 100%;
+            max-height: none;
+            overflow: visible;
+          }}
+          .viewpoint-sheet-content .sheet-preview-root * {{
+            max-width: 100%;
+            box-sizing: border-box;
+          }}
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content .js-plotly-plot,
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content .plot-container,
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content .svg-container,
+          .viewpoint-zoom-entire-view .viewpoint-sheet-content .main-svg {{
             width: 100% !important;
             height: 100% !important;
+          }}
+          .viewpoint-zoom-fit-width .viewpoint-sheet-content .js-plotly-plot,
+          .viewpoint-zoom-fit-width .viewpoint-sheet-content .plot-container {{
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
           }}
           .viewpoint-sheet-content .plotly .main-svg {{
             position: absolute;
             top: 0;
             left: 0;
+          }}
+          .viewpoint-zone-rendered.viewpoint-zoom-fit-width {{
+            overflow-x: hidden;
+            overflow-y: auto;
+          }}
+          .viewpoint-zone-rendered.viewpoint-zoom-entire-view {{
+            overflow: hidden;
+          }}
+          .viewpoint-zone-rendered.viewpoint-slot-compact .viewpoint-sheet-content {{
+            overflow: hidden;
+          }}
+          .viewpoint-zone-rendered.viewpoint-slot-compact .viewpoint-sheet-content .sheet-preview-root {{
+            height: 100%;
+            min-height: 0;
+          }}
+          .viewpoint-zone-rendered.viewpoint-slot-compact .viewpoint-sheet-content div[style] {{
+            width: 100% !important;
+            height: 100% !important;
+            max-height: 100% !important;
+            min-height: 0 !important;
+            font-size: 10px !important;
+            line-height: 1.1 !important;
           }}
           .sheet-preview-table {{
             width: 100%;
@@ -5405,6 +5468,13 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
 
     with st.spinner("Loading dashboard layers and filter values..."):
         applied_by_dashboard = st.session_state.setdefault("applied_dashboard_filters", {})
+        pending_filter = st.session_state.pop("_canvas_filter_event", None)
+        if pending_filter and pending_filter.get("dashboard") == selected_dashboard:
+            pending_param = str(pending_filter.get("param") or "")
+            if pending_param:
+                applied_by_dashboard.setdefault(selected_dashboard, {})[pending_param] = (
+                    pending_filter.get("values") or []
+                )
         dashboard_applied = dict(applied_by_dashboard.get(selected_dashboard) or {})
         dashboard = enrich_dashboard_layout_metadata(
             next(item for item in layouts if item["dashboard_name"] == selected_dashboard),
@@ -5490,6 +5560,17 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             "with Snowflake parquet extracts present in the datasource catalog."
         )
 
+    accepted_viewpoints = [
+        item
+        for item in components
+        if item.get("component_type") == "viewpoint" and item.get("accepted_sheet_html")
+    ]
+    if accepted_viewpoints:
+        st.caption(
+            f"{len(accepted_viewpoints)} accepted sheet view(s) embedded in this dashboard. "
+            "Refresh this page after accepting new sheets in the studio."
+        )
+
     dashboard_html = render_dashboard_html(dashboard, max_canvas_width=max_width)
     canvas_height = int(round(int(size["h"]) * min(max_width / int(size["w"]), 1.0))) + 20
 
@@ -5505,12 +5586,21 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
         if event_ts and event_ts != last_ts:
             applied_by_dashboard = st.session_state.setdefault("applied_dashboard_filters", {})
             dashboard_applied = applied_by_dashboard.setdefault(selected_dashboard, {})
-            dashboard_applied[filter_event.get("param") or ""] = filter_event.get("values") or []
+            filter_param = str(filter_event.get("param") or "")
+            filter_values = filter_event.get("values") or []
+            if filter_param:
+                dashboard_applied[filter_param] = filter_values
+            st.session_state["_canvas_filter_event"] = {
+                "dashboard": selected_dashboard,
+                "param": filter_param,
+                "values": filter_values,
+                "ts": event_ts,
+            }
             st.session_state["filter_processing"] = {
                 "param": filter_event.get("param"),
                 "field": filter_event.get("field"),
                 "datasource": filter_event.get("datasource"),
-                "values": filter_event.get("values") or [],
+                "values": filter_values,
                 "dashboard": selected_dashboard,
             }
             st.session_state["last_filter_apply_ts"] = event_ts

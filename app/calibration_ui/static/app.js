@@ -84,6 +84,7 @@ const els = {
   inspectSheetSelect: document.getElementById("inspect-sheet-select"),
   inspectAcceptedPill: document.getElementById("inspect-accepted-pill"),
   inspectViewDescription: document.getElementById("inspect-view-description"),
+  inspectUserIntent: document.getElementById("inspect-user-intent"),
   inspectPromptEditor: document.getElementById("inspect-prompt-editor"),
   inspectResetPromptBtn: document.getElementById("inspect-reset-prompt-btn"),
   inspectGeneratePromptBtn: document.getElementById("inspect-generate-prompt-btn"),
@@ -915,13 +916,33 @@ function collectInspectAppliedValues() {
   return { appliedFilters, appliedParameters };
 }
 
-function wrapInspectPreviewHtml(fragment) {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;padding:8px;background:#0b1518;color:#e8f0f2;} .sheet-preview-root{width:100%;}</style></head><body>${fragment}</body></html>`;
+function wrapInspectPreviewHtml(fragment, viewport) {
+  const widthPx = Number(viewport?.width_px || viewport?.width || 0);
+  const heightPx = Number(viewport?.height_px || viewport?.height || 0);
+  const zoomType = String(viewport?.zoom_mode || viewport?.zoom_type || "entire-view").toLowerCase();
+  const isFitWidth = zoomType === "fit-width";
+  let sized;
+  if (isFitWidth) {
+    const widthRule = widthPx > 0 ? `width:${widthPx}px;max-width:100%;` : "width:100%;";
+    const heightRule = heightPx > 0 ? `max-height:${heightPx}px;` : "";
+    sized = `html,body{${widthRule}${heightRule}margin:0;padding:0;overflow-x:hidden;overflow-y:auto;box-sizing:border-box;}`;
+  } else if (widthPx > 0 && heightPx > 0) {
+    sized = `html,body{width:${widthPx}px;height:${heightPx}px;max-width:100%;max-height:100%;margin:0;padding:0;overflow:hidden;box-sizing:border-box;}`;
+  } else {
+    sized = "html,body{margin:0;padding:0;overflow:hidden;box-sizing:border-box;}";
+  }
+  const rootRules = isFitWidth
+    ? ".sheet-preview-root{width:100%;max-width:100%;height:auto;max-height:none;overflow-x:hidden;overflow-y:visible;box-sizing:border-box;position:relative;}" +
+      ".sheet-preview-root *{max-width:100%;box-sizing:border-box;}"
+    : ".sheet-preview-root{width:100%;height:100%;max-width:100%;max-height:100%;overflow:hidden;box-sizing:border-box;position:relative;}" +
+      ".sheet-preview-root *{max-width:100%;box-sizing:border-box;}";
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${sized} body{background:#0b1518;color:#e8f0f2;} ${rootRules}</style></head><body>${fragment}</body></html>`;
 }
 
 function renderInspectPreview(context) {
   const html = context.preview_html;
   const error = context.preview_error;
+  const viewport = context.viewport || context.sheet_spec?.viewport || {};
   els.inspectPreviewFrame.innerHTML = "";
   if (error) {
     const err = document.createElement("p");
@@ -941,7 +962,7 @@ function renderInspectPreview(context) {
   iframe.className = "inspect-preview-iframe";
   iframe.title = "Live sheet preview";
   iframe.sandbox = "allow-scripts allow-same-origin";
-  iframe.srcdoc = wrapInspectPreviewHtml(html);
+  iframe.srcdoc = wrapInspectPreviewHtml(html, viewport);
   els.inspectPreviewFrame.appendChild(iframe);
 }
 
@@ -956,6 +977,7 @@ function renderInspectContext(context) {
   inspectContext = context;
   inspectBasePrompt = context.base_prompt || context.prompt || "";
   els.inspectViewDescription.value = context.view_description || "";
+  renderInspectUserIntent(context.user_directive || "");
   els.inspectPromptEditor.value = context.prompt || "";
   syncInspectPromptSize();
   els.inspectSpecPreview.textContent = JSON.stringify(
@@ -1202,6 +1224,63 @@ async function continueToInspectSheets() {
   }
 }
 
+function renderInspectUserIntent(directive) {
+  if (!els.inspectUserIntent) {
+    return;
+  }
+  const text = String(directive || "").trim();
+  if (!text) {
+    els.inspectUserIntent.hidden = true;
+    els.inspectUserIntent.textContent = "";
+    return;
+  }
+  els.inspectUserIntent.hidden = false;
+  els.inspectUserIntent.textContent = `Understood User Intent : - ${text}`;
+}
+
+function showInspectAgentStatus(data, fallbackMessage) {
+  const parts = [];
+  if (data?.agent_note) {
+    parts.push(data.agent_note);
+  }
+  if (fallbackMessage) {
+    parts.push(fallbackMessage);
+  }
+  if (!parts.length) {
+    return;
+  }
+  els.inspectStatus.hidden = false;
+  els.inspectStatus.textContent = parts.join(" · ");
+}
+
+async function interpretInspectViewDescription() {
+  if (!inspectContext || !els.inspectViewDescription.value.trim()) {
+    return;
+  }
+  try {
+    const response = await fetch("/api/inspect/interpret-view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        view_description: els.inspectViewDescription.value,
+      }),
+    });
+    const data = await readJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(data.error || "Could not interpret view description.");
+    }
+    if (data.user_directive) {
+      inspectContext.user_directive = data.user_directive;
+      renderInspectUserIntent(data.user_directive);
+    }
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  }
+}
+
 async function saveInspectSessionFields() {
   if (!inspectContext || inspectPromptBusy) {
     return;
@@ -1296,6 +1375,11 @@ async function generateStrictInspectPrompt() {
       warning: data.warning,
       prompt_changed: data.prompt_changed,
     });
+    if (data.user_directive) {
+      inspectContext.user_directive = data.user_directive;
+      renderInspectUserIntent(data.user_directive);
+      showInspectAgentStatus(data, "Prompt generated with interpreted view intent.");
+    }
   } catch (error) {
     els.inspectStatus.hidden = false;
     els.inspectStatus.textContent = error.message;
@@ -1325,14 +1409,19 @@ async function generateInspectCode() {
         prompt: els.inspectPromptEditor.value,
       }),
     });
-    const data = await response.json();
+    const data = await readJsonResponse(response);
     if (!response.ok) {
       throw new Error(data.error || "LLM generation failed.");
     }
     inspectContext.generated_code = data.generated_code;
     inspectContext.iteration = data.iteration;
+    if (data.user_directive) {
+      inspectContext.user_directive = data.user_directive;
+      renderInspectUserIntent(data.user_directive);
+    }
     els.inspectCodePreview.textContent = data.generated_code || "";
     els.inspectIterationLabel.textContent = `Iteration ${data.iteration || 0}`;
+    showInspectAgentStatus(data);
     await previewInspectSheet(data.generated_code);
   } catch (error) {
     els.inspectStatus.hidden = false;
@@ -1366,7 +1455,12 @@ async function previewInspectSheet(codeOverride) {
   }
   inspectContext.preview_html = data.html;
   inspectContext.preview_error = data.error;
+  if (data.generated_code) {
+    inspectContext.generated_code = data.generated_code;
+    els.inspectCodePreview.textContent = data.generated_code;
+  }
   renderInspectPreview(inspectContext);
+  showInspectAgentStatus(data, data.error ? "Preview failed." : null);
 }
 
 async function refineInspectSheet() {
@@ -1394,7 +1488,7 @@ async function refineInspectSheet() {
         applied_parameters: appliedParameters,
       }),
     });
-    const data = await response.json();
+    const data = await readJsonResponse(response);
     if (!response.ok) {
       throw new Error(data.error || "Refine request failed.");
     }
@@ -1402,9 +1496,13 @@ async function refineInspectSheet() {
     inspectContext.iteration = data.iteration;
     inspectContext.preview_html = data.preview_html;
     inspectContext.preview_error = data.preview_error;
+    if (data.refine_directive) {
+      inspectContext.refine_directive = data.refine_directive;
+    }
     els.inspectCodePreview.textContent = data.generated_code || "";
     els.inspectIterationLabel.textContent = `Iteration ${data.iteration || 0}`;
     renderInspectPreview(inspectContext);
+    showInspectAgentStatus(data, "Refinement applied.");
     els.inspectFeedback.value = "";
   } catch (error) {
     els.inspectStatus.hidden = false;
@@ -1584,7 +1682,16 @@ els.inspectPromptEditor.addEventListener("blur", () => {
     saveInspectSessionFields();
   }
 });
-els.inspectViewDescription.addEventListener("blur", saveInspectSessionFields);
+els.inspectViewDescription.addEventListener("blur", () => {
+  if (!els.inspectViewDescription.value.trim()) {
+    renderInspectUserIntent("");
+  }
+  if (!inspectPromptBusy) {
+    saveInspectSessionFields()
+      .then(() => interpretInspectViewDescription())
+      .catch(() => {});
+  }
+});
 
 els.navItems.forEach((button) => {
   button.addEventListener("click", () => {
