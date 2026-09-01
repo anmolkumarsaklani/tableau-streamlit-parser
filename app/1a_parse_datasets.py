@@ -117,9 +117,38 @@ class TableauWorkbookParser:
             raise FileNotFoundError(f"Workbook not found: {workbook_path}")
         suffix = workbook_path.suffix.lower()
         if suffix == ".twb":
-            return WorkbookPayload(workbook_path, None, workbook_path, workbook_path.read_text(encoding="utf-8-sig"), [])
+            package_files: list[str] = []
+            extracted_dir: Path | None = None
+            parent = workbook_path.parent
+            sibling_assets = [
+                path
+                for path in parent.rglob("*")
+                if path.is_file() and self._file_extension(str(path)) in LOCAL_DATA_EXTENSIONS
+            ]
+            if parent.name == "extracted" or sibling_assets:
+                extracted_dir = parent
+                package_files = sorted(
+                    str(path.relative_to(parent)).replace("\\", "/")
+                    for path in parent.rglob("*")
+                    if path.is_file()
+                )
+            return WorkbookPayload(
+                workbook_path,
+                extracted_dir,
+                workbook_path,
+                workbook_path.read_text(encoding="utf-8-sig"),
+                package_files,
+            )
+        if suffix == ".xml":
+            return WorkbookPayload(
+                workbook_path,
+                None,
+                workbook_path,
+                workbook_path.read_text(encoding="utf-8-sig"),
+                [],
+            )
         if suffix != ".twbx":
-            raise ValueError("Input must be a .twb or .twbx Tableau workbook.")
+            raise ValueError("Input must be a .twb, .twbx, or .xml Tableau workbook.")
 
         extracted_dir = Path(tempfile.mkdtemp(prefix="tableau_workbook_"))
         with zipfile.ZipFile(workbook_path) as archive:

@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=8" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=9" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -66,6 +66,13 @@
             <span class="nav-copy">
               <strong>Enter Coordinates</strong>
               <span>Calibrate pixel bounds</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-screen="inspect">
+            <span class="nav-step">7</span>
+            <span class="nav-copy">
+              <strong>Inspect Sheets</strong>
+              <span>Generate and refine chart views</span>
             </span>
           </button>
         </nav>
@@ -125,8 +132,8 @@
                   <p class="eyebrow">Step 3</p>
                   <h2>Upload Workbook</h2>
                   <p class="hint">
-                    Upload a <code>.twb</code> or packed <code>.twbx</code> file to parse dashboards,
-                    worksheets, and layout metadata.
+                    Upload a packed <code>.twbx</code> package or a standalone <code>.twb</code> workbook XML file.
+                    <code>.twbx</code> files are extracted automatically to load the embedded workbook and image assets.
                   </p>
                 </div>
               </header>
@@ -259,8 +266,135 @@
               <div class="launch-card" id="launch-card" hidden>
                 <span class="tick-lg">✓</span>
                 <h2>Calibration complete</h2>
-                <p>The Streamlit viewer is opening in a separate terminal.</p>
-                <a id="streamlit-link" href="http://localhost:8501" target="_blank" rel="noreferrer">Open viewer</a>
+                <p>
+                  Preview the Streamlit dashboard with calibrated layout and parsed components,
+                  or continue to Inspect Sheets to generate chart code for each viewpoint.
+                </p>
+                <div class="launch-actions">
+                  <button type="button" class="next-btn launch-btn-secondary" id="calibration-view-dashboard-btn">
+                    View Dashboard
+                  </button>
+                  <button type="button" class="next-btn" id="calibration-continue-btn">
+                    Continue to Inspect Sheets
+                  </button>
+                </div>
+                <a
+                  id="streamlit-link"
+                  class="launch-streamlit-link"
+                  href="http://localhost:8501"
+                  target="_blank"
+                  rel="noreferrer"
+                  hidden
+                >
+                  Open viewer in new tab
+                </a>
+              </div>
+            </section>
+          </section>
+
+          <section class="page inspect-page" id="page-inspect" data-screen="inspect" hidden>
+            <section class="cal-card glass" id="inspect-stage">
+              <header class="cal-head">
+                <div>
+                  <p class="eyebrow">Step 7</p>
+                  <h2>Inspect Sheets</h2>
+                  <p class="hint">
+                    Review the fixed render prompt, send it to the LLM, preview the generated chart,
+                    refine with feedback, and accept the final view for the Streamlit dashboard.
+                  </p>
+                </div>
+                <div class="inspect-summary-chip" id="inspect-summary-chip" hidden></div>
+              </header>
+
+              <div class="inspect-empty" id="inspect-empty" hidden>
+                <p>Complete coordinate calibration first, then inspect sheets here.</p>
+                <button type="button" class="next-btn" id="goto-calibration-btn">Go to Enter Coordinates</button>
+              </div>
+
+              <p class="status-line" id="inspect-status" hidden></p>
+
+              <div class="inspect-layout" id="inspect-layout" hidden>
+                <div class="inspect-row inspect-toolbar" id="inspect-toolbar">
+                  <label class="inspect-select-field">
+                    <span>Dashboard</span>
+                    <select id="inspect-dashboard-select"></select>
+                  </label>
+                  <label class="inspect-select-field">
+                    <span>Sheet</span>
+                    <select id="inspect-sheet-select"></select>
+                  </label>
+                  <span class="inspect-status-pill" id="inspect-accepted-pill" hidden>Accepted</span>
+                </div>
+
+                <div class="inspect-row inspect-block">
+                  <h3>View description <span class="inspect-optional-label">(optional)</span></h3>
+                  <p class="inspect-field-hint">
+                    Briefly describe this view to optimize chart rendering. Used only for the first LLM generation attempt.
+                  </p>
+                  <textarea
+                    id="inspect-view-description"
+                    class="inspect-view-description"
+                    spellcheck="true"
+                    placeholder="Briefly describe this view to optimize chart rendering."
+                  ></textarea>
+                </div>
+
+                <div class="inspect-row inspect-split-row">
+                  <div class="inspect-block inspect-half">
+                    <div class="inspect-block-head">
+                      <h3>Render prompt</h3>
+                      <div class="inspect-block-actions">
+                        <button type="button" class="ghost-btn" id="inspect-generate-prompt-btn">Generate Prompt</button>
+                        <button type="button" class="ghost-btn" id="inspect-reset-prompt-btn">Reset prompt</button>
+                      </div>
+                    </div>
+                    <textarea id="inspect-prompt-editor" class="inspect-prompt-editor" spellcheck="false"></textarea>
+                  </div>
+                  <div class="inspect-block inspect-half">
+                    <h3>Sheet data points</h3>
+                    <pre id="inspect-spec-preview" class="inspect-spec-preview"></pre>
+                  </div>
+                </div>
+
+                <div class="inspect-row inspect-block">
+                  <h3>Dashboard filters for this sheet</h3>
+                  <div id="inspect-controls" class="inspect-controls"></div>
+                </div>
+
+                <div class="inspect-row inspect-actions inspect-actions-primary">
+                  <button type="button" class="inspect-btn" id="inspect-generate-btn">Send to LLM</button>
+                  <button type="button" class="inspect-btn" id="inspect-preview-btn">Run preview</button>
+                </div>
+
+                <div class="inspect-row inspect-block inspect-preview-block">
+                  <div class="inspect-block-head">
+                    <h3>Live sheet preview</h3>
+                    <span id="inspect-iteration-label" class="inspect-iteration-label"></span>
+                  </div>
+                  <div id="inspect-preview-frame" class="inspect-preview-frame">
+                    <p class="inspect-preview-empty">Generate code and run preview to see the chart here.</p>
+                  </div>
+                </div>
+
+                <div class="inspect-row inspect-block">
+                  <h3>Generated code</h3>
+                  <pre id="inspect-code-preview" class="inspect-code-preview inspect-code-wide"></pre>
+                </div>
+
+                <div class="inspect-row inspect-block">
+                  <h3>Refine chart</h3>
+                  <textarea id="inspect-feedback" class="inspect-feedback" placeholder="Describe issues or changes required in the generated chart/view..."></textarea>
+                </div>
+
+                <div class="inspect-row inspect-actions inspect-actions-secondary">
+                  <button type="button" class="inspect-btn" id="inspect-refine-btn">Send feedback to LLM</button>
+                  <button type="button" class="inspect-btn" id="inspect-accept-btn">Accept Sheet View</button>
+                </div>
+
+                <div class="inspect-row inspect-final-actions" id="inspect-final-actions" hidden>
+                  <button type="button" class="inspect-btn" id="inspect-finalize-btn">Launch Streamlit Viewer</button>
+                  <a id="inspect-streamlit-link" href="http://localhost:8501" target="_blank" rel="noreferrer">Open viewer</a>
+                </div>
               </div>
             </section>
           </section>
@@ -276,6 +410,6 @@
         <p class="veil-sub" id="veil-sub">Live parser status updates appear here.</p>
       </div>
     </div>
-    <script src="{{ url_for('static', filename='app.js') }}?v=8"></script>
+    <script src="{{ url_for('static', filename='app.js') }}?v=24"></script>
   </body>
 </html>

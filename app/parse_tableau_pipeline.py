@@ -35,7 +35,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from importlib import import_module
 
@@ -47,6 +47,13 @@ from paths import (
     USER_WORKBOOKS_DIR,
     ensure_user_workbooks_dir,
     new_workbook_session_dir,
+)
+from json_utils import (
+    DASHBOARD_FILTER_ALL_VALUES,
+    DASHBOARD_FILTER_ALL_VALUES_LABEL,
+    dashboard_filter_option_label,
+    dropdown_filter_ui_values,
+    normalize_dashboard_filter_applied_values,
 )
 from status_log import log_status
 
@@ -66,6 +73,11 @@ run_worksheet_parse = _parse_worksheet_json.run_worksheet_parse
 load_worksheet_summary = _parse_worksheet_json.load_worksheet_summary
 build_quick_filter_display_names = _parse_worksheet_json.build_quick_filter_display_names
 build_worksheet_filter_index = _parse_worksheet_json.build_worksheet_filter_index
+build_filter_group_index = _parse_worksheet_json.build_filter_group_index
+_sheet_render_spec = import_module("sheet_render_spec")
+build_workbook_sheet_render_package = _sheet_render_spec.build_workbook_sheet_render_package
+save_sheet_render_package = _sheet_render_spec.save_sheet_render_package
+generate_sheet_code_via_zllama = _sheet_render_spec.generate_sheet_code_via_zllama
 run_dataset_extraction = _parse_datasets.run_dataset_extraction
 load_datasource_catalog = _parse_datasets.load_datasource_catalog
 get_datasource_from_catalog = _parse_datasets.get_datasource_from_catalog
@@ -920,8 +932,18 @@ def _iter_dataset_parquet_paths(dataset: dict[str, Any]) -> list[Path]:
 
         if path.suffix.lower() != ".parquet":
             continue
+        if not path.exists():
+            parent = path.parent
+            if parent.exists() and parent.is_dir():
+                for parquet_file in sorted(parent.glob("*.parquet")):
+                    file_key = str(parquet_file.resolve())
+                    if file_key in seen:
+                        continue
+                    seen.add(file_key)
+                    files.append(parquet_file)
+            continue
         file_key = str(path.resolve())
-        if file_key in seen or not path.exists():
+        if file_key in seen:
             continue
         seen.add(file_key)
         files.append(path)
@@ -1337,7 +1359,11 @@ def _worksheet_context_constraints(
         if not field_name or not param:
             continue
         if applied_filters.get(param):
-            constraints[str(field_name)] = list(applied_filters[param])
+            applied = list(applied_filters[param])
+            if applied and not (
+                len(applied) == 1 and str(applied[0]) == DASHBOARD_FILTER_ALL_VALUES
+            ):
+                constraints[str(field_name)] = applied
             continue
         default_member = definition.get("default_member")
         if default_member is not None and str(default_member).strip() != "":
@@ -1351,11 +1377,11 @@ def _default_filter_applied_values(
     worksheet_field_def: dict[str, Any] | None,
 ) -> list[str]:
     if not filter_values:
-        return []
+        return [DASHBOARD_FILTER_ALL_VALUES]
 
     render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
     if render_as == "multiselect":
-        return list(filter_values)
+        return [DASHBOARD_FILTER_ALL_VALUES]
 
     default_member = (
         worksheet_field_def.get("default_member")
@@ -1364,14 +1390,19 @@ def _default_filter_applied_values(
     )
     if default_member is not None and str(default_member).strip() != "":
         default_text = str(default_member)
+        if default_text == "All":
+            return [DASHBOARD_FILTER_ALL_VALUES]
         if default_text in filter_values:
             return [default_text]
 
     values_scope = str(component.get("values_scope") or "").lower()
     if values_scope == "context" and default_member is not None and str(default_member).strip() != "":
-        return [str(default_member)]
+        default_text = str(default_member)
+        if default_text == "All":
+            return [DASHBOARD_FILTER_ALL_VALUES]
+        return [default_text]
 
-    return [filter_values[0]]
+    return [DASHBOARD_FILTER_ALL_VALUES]
 
 
 def _normalize_applied_filter_values(
@@ -1380,13 +1411,15 @@ def _normalize_applied_filter_values(
     component: dict[str, Any],
     worksheet_field_def: dict[str, Any] | None,
 ) -> list[str]:
-    allowed = set(filter_values)
+    allowed = set(filter_values) | {DASHBOARD_FILTER_ALL_VALUES}
     cleaned = [value for value in (applied_values or []) if value in allowed]
     if cleaned:
         render_as = component.get("render_as") or infer_filter_render_as(component.get("mode"))
-        if render_as == "multiselect" and len(cleaned) == len(filter_values):
-            return list(filter_values)
-        return cleaned
+        return normalize_dashboard_filter_applied_values(
+            cleaned,
+            filter_values,
+            render_as=render_as,
+        )
     return _default_filter_applied_values(component, filter_values, worksheet_field_def)
 
 
@@ -1448,7 +1481,10 @@ def resolve_dashboard_filter_values(
                     if not peer_field or not peer_param:
                         continue
                     peer_applied = group_applied.get(peer_param) or resolved_applied.get(peer_param)
-                    if peer_applied:
+                    if peer_applied and not (
+                        len(peer_applied) == 1
+                        and str(peer_applied[0]) == DASHBOARD_FILTER_ALL_VALUES
+                    ):
                         query_constraints[peer_field] = list(peer_applied)
                         continue
                     peer_render = peer.get("render_as") or infer_filter_render_as(peer.get("mode"))
@@ -2299,6 +2335,48 @@ def annotate_text_layout_issues(components: list[dict[str, Any]]) -> None:
         component["scroll_enabled"] = should_enable_text_scroll(component)
 
 
+def enrich_dashboard_with_accepted_sheet_views(
+    dashboard: dict[str, Any],
+    *,
+    workbook_dir: Path | None = None,
+    stem: str | None = None,
+    datasource_catalog: dict[str, Any] | None = None,
+    applied_filters: dict[str, list[str]] | None = None,
+    applied_parameters: dict[str, Any] | None = None,
+    combined_dashboards: list[dict[str, Any]] | None = None,
+) -> None:
+    if not workbook_dir or not stem:
+        return
+    try:
+        from sheet_inspect_service import render_accepted_sheet_html
+    except Exception:
+        return
+
+    dashboard_name = str(dashboard.get("dashboard_name") or "")
+    for component in dashboard.get("components") or []:
+        if component.get("component_type") != "viewpoint":
+            continue
+        sheet_name = str(component.get("name") or "")
+        accepted_html = render_accepted_sheet_html(
+            dashboard_name=dashboard_name,
+            sheet_name=sheet_name,
+            workbook_dir=Path(workbook_dir),
+            stem=str(stem),
+            datasource_catalog=datasource_catalog,
+            applied_filters=applied_filters,
+            applied_parameters=applied_parameters,
+            combined_dashboards=combined_dashboards,
+        )
+        if not accepted_html:
+            continue
+        component["accepted_sheet_html"] = accepted_html
+        for placement in component.get("dashboard_placements") or []:
+            zoom_type = ((placement.get("zoom") or {}).get("type") or "entire-view").lower()
+            if zoom_type == "fit-width":
+                component["accepted_sheet_scroll"] = True
+                break
+
+
 def enrich_dashboard_layout_metadata(
     dashboard: dict[str, Any],
     name_catalog: list[dict[str, Any]] | None = None,
@@ -2309,6 +2387,9 @@ def enrich_dashboard_layout_metadata(
     filter_value_index: FilterValueIndex | None = None,
     worksheet_filter_index: dict[str, dict[str, dict[str, Any]]] | None = None,
     applied_filters: dict[str, list[str]] | None = None,
+    workbook_dir: Path | None = None,
+    workbook_stem: str | None = None,
+    combined_dashboards: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     components = dashboard.get("components") or []
     for component in components:
@@ -2323,6 +2404,14 @@ def enrich_dashboard_layout_metadata(
             filter_value_index=filter_value_index,
             worksheet_filter_index=worksheet_filter_index,
             applied_filters=applied_filters,
+        )
+        enrich_dashboard_with_accepted_sheet_views(
+            dashboard,
+            workbook_dir=workbook_dir,
+            stem=workbook_stem,
+            datasource_catalog=datasource_catalog,
+            applied_filters=resolved_applied,
+            combined_dashboards=combined_dashboards,
         )
         if name_catalog:
             annotate_button_navigation(
@@ -3233,6 +3322,7 @@ def run_pipeline(
     output_dir: str | Path | None = None,
     extract_datasets: bool = False,
     env_path: str | Path | None = None,
+    package_workbook_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Run steps 1-4 and return joined dashboard records plus worksheet metadata.
@@ -3309,8 +3399,9 @@ def run_pipeline(
 
     if extract_datasets or save_intermediates:
         log_status("Running datasource inventory and dataset extraction...")
+        dataset_workbook_path = Path(package_workbook_path) if package_workbook_path else xml_path
         dataset_result = run_dataset_extraction(
-            xml_path,
+            dataset_workbook_path,
             out_dir,
             env_path=env_path or APP_DIR / ".env",
         )
@@ -3360,6 +3451,20 @@ def run_pipeline(
             parameter_controls_catalog,
             out_dir / f"{stem}_parameter_controls.csv",
         )
+        log_status("Building sheet render specs and LLM prompts...")
+        sheet_render_package = build_workbook_sheet_render_package(
+            worksheets_parsed=result.get("worksheets_parsed"),
+            combined_dashboards=combined_dashboards,
+            datasource_catalog=result.get("datasource_catalog"),
+            parameter_controls_catalog=parameter_controls_catalog,
+        )
+        sheet_render_paths = save_sheet_render_package(
+            sheet_render_package,
+            out_dir,
+            stem=stem,
+        )
+        result["sheet_render_specs"] = sheet_render_package
+        result["sheet_render_paths"] = sheet_render_paths
         log_status("Intermediate parser artifacts saved.")
 
     return result
@@ -3416,36 +3521,120 @@ def discover_calibrated_files(base_dir: Path | None = None) -> list[Path]:
     ensure_user_workbooks_dir()
     search_root = Path(base_dir) if base_dir else USER_WORKBOOKS_DIR
     files = sorted(search_root.rglob("*_calibrated_layouts.json"))
-    seen = {path.resolve() for path in files}
     active = load_active_workbook() or {}
 
-    extras: list[Path] = []
-    calibrated_path = active.get("calibrated_path")
-    if calibrated_path:
-        extras.append(Path(calibrated_path))
-    workbook_dir = active.get("workbook_dir")
-    if workbook_dir:
-        extras.extend(Path(workbook_dir).glob("*_calibrated_layouts.json"))
-
-    preferred: list[Path] = []
-    for path in extras:
-        resolved = path.resolve()
-        if path.exists() and resolved not in seen:
-            preferred.append(path)
-            seen.add(resolved)
-        elif path.exists() and resolved in seen:
-            preferred.append(path)
-
-    # Keep the active workbook file first, then any other discovered copies.
     ordered: list[Path] = []
-    seen_ordered: set[Path] = set()
-    for path in preferred + files:
+    seen: set[Path] = set()
+
+    def add(path: Path | None) -> None:
+        if path is None or not path.exists():
+            return
         resolved = path.resolve()
-        if resolved in seen_ordered:
-            continue
-        seen_ordered.add(resolved)
+        if resolved in seen:
+            return
+        seen.add(resolved)
         ordered.append(path)
+
+    active_calibrated = active.get("calibrated_path")
+    if active_calibrated:
+        add(Path(str(active_calibrated)))
+
+    session_dir = active.get("session_dir")
+    if session_dir:
+        session_root = Path(str(session_dir))
+        if session_root.exists():
+            for path in sorted(session_root.rglob("*_calibrated_layouts.json")):
+                add(path)
+
+    for path in files:
+        add(path)
+
     return ordered
+
+
+def calibrated_layout_option_label(path: Path) -> str:
+    try:
+        return str(path.relative_to(USER_WORKBOOKS_DIR))
+    except ValueError:
+        return str(path)
+
+
+def _artifact_search_dirs(
+    calibrated_path: Path,
+    active_workbook: dict[str, Any] | None = None,
+) -> list[Path]:
+    active_workbook = active_workbook or {}
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(candidate: Path | None) -> None:
+        if candidate is None:
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if not candidate.exists() or not candidate.is_dir() or resolved in seen:
+            return
+        seen.add(resolved)
+        dirs.append(candidate)
+
+    for key in ("session_dir", "workbook_dir"):
+        value = active_workbook.get(key)
+        if value:
+            add(Path(str(value)))
+
+    add(calibrated_path.parent)
+    if calibrated_path.parent.parent:
+        add(calibrated_path.parent.parent)
+    return dirs
+
+
+def _find_artifact_in_dirs(search_dirs: Iterable[Path], glob_pattern: str) -> Path | None:
+    for directory in search_dirs:
+        matches = sorted(directory.glob(glob_pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def resolve_workbook_artifact_paths(
+    calibrated_path: Path,
+    active_workbook: dict[str, Any] | None = None,
+) -> dict[str, Path | None]:
+    """Resolve sibling parser artifacts for a calibrated layouts file."""
+    active_workbook = active_workbook or {}
+    calibrated_path = Path(calibrated_path)
+    search_dirs = _artifact_search_dirs(calibrated_path, active_workbook)
+    active_cal = active_workbook.get("calibrated_path")
+    use_active = bool(active_cal and Path(str(active_cal)).resolve() == calibrated_path.resolve())
+
+    def pick(active_key: str, glob_pattern: str, discover_fn) -> Path | None:
+        if use_active:
+            active_value = active_workbook.get(active_key)
+            if active_value:
+                candidate = Path(str(active_value))
+                if candidate.exists():
+                    return candidate
+        found = _find_artifact_in_dirs(search_dirs, glob_pattern)
+        if found is not None:
+            return found
+        return discover_fn(calibrated_path)
+
+    return {
+        "catalog_path": pick("catalog_path", "*_datasource_catalog.json", discover_datasource_catalog_file),
+        "worksheets_parsed_path": pick(
+            "worksheets_parsed_path",
+            "*_worksheets_parsed.json",
+            discover_worksheets_parsed_file,
+        ),
+        "names_csv": pick("names_csv", "*_names.csv", discover_name_catalog_file),
+        "combined_path": pick(
+            "combined_path",
+            "*_combined_dashboards.json",
+            discover_combined_dashboards_file,
+        ),
+    }
 
 
 def load_calibrated_layouts_file(path: str | Path) -> list[dict[str, Any]]:
@@ -3498,18 +3687,21 @@ def discover_worksheets_parsed_file(calibrated_path: Path) -> Path | None:
 
 def load_dashboard_filter_context(
     calibrated_path: Path,
+    active_workbook: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any] | None, Path | None, list[dict[str, Any]]]:
     quick_filter_names: dict[str, str] = {}
     datasource_catalog: dict[str, Any] | None = None
     catalog_path: Path | None = None
     worksheets: list[dict[str, Any]] = []
+    active_workbook = active_workbook or {}
+    artifacts = resolve_workbook_artifact_paths(calibrated_path, active_workbook)
 
-    worksheets_path = discover_worksheets_parsed_file(calibrated_path)
+    worksheets_path = artifacts.get("worksheets_parsed_path")
     if worksheets_path and worksheets_path.exists():
         worksheets = json.loads(worksheets_path.read_text(encoding="utf-8"))
         quick_filter_names = build_quick_filter_display_names(worksheets)
 
-    catalog_path = discover_datasource_catalog_file(calibrated_path)
+    catalog_path = artifacts.get("catalog_path")
     if catalog_path and catalog_path.exists():
         datasource_catalog = load_datasource_catalog(catalog_path)
 
@@ -3761,6 +3953,16 @@ def _render_viewpoint_layer_html(
 ) -> str:
     name = html.escape(component.get("name") or "viewpoint")
     style = _positioned_zone_style(x, y, w, h, z_index)
+    accepted_html = component.get("accepted_sheet_html")
+    if accepted_html:
+        overflow = "auto" if component.get("accepted_sheet_scroll") else "hidden"
+        return f"""
+                <div class="viewpoint-zone viewpoint-zone-rendered" title="{name}" style="{style}; overflow:{overflow};">
+                  <div class="viewpoint-sheet-content">
+                    {accepted_html}
+                  </div>
+                </div>
+                """
     return f"""
                 <div class="viewpoint-zone" title="{name}" style="{style}"></div>
                 """
@@ -4197,7 +4399,11 @@ def _render_filter_control_html(
             checkbox_html.append(
                 '<div class="filter-popover-empty">No values loaded</div>'
             )
-        trigger_text = "(All)" if len(applied_values) >= len(values) and values else f"({len(applied_values)})"
+        trigger_text = (
+            DASHBOARD_FILTER_ALL_VALUES_LABEL
+            if len(applied_values) >= len(values) and values
+            else f"({len(applied_values)})"
+        )
         return (
             f'<div class="filter-checkdropdown floating-menu-host" {data_attrs} '
             f'data-filter-mode="checkdropdown">'
@@ -4213,19 +4419,23 @@ def _render_filter_control_html(
             f"</div>"
         )
 
+    ui_values = dropdown_filter_ui_values(values)
     option_buttons: list[str] = []
-    selected_value = str(applied_values[0]) if applied_values else (str(values[0]) if values else "(All)")
-    for value in values:
+    selected_value = str(applied_values[0]) if applied_values else DASHBOARD_FILTER_ALL_VALUES
+    if selected_value not in ui_values:
+        selected_value = DASHBOARD_FILTER_ALL_VALUES
+    for value in ui_values:
         escaped_value = html.escape(str(value))
         selected_class = " is-selected" if str(value) == selected_value else ""
+        option_label = html.escape(dashboard_filter_option_label(value))
         option_buttons.append(
             f'<button type="button" class="filter-menu-option{selected_class}" data-value="{escaped_value}">'
-            f"{escaped_value}</button>"
+            f"{option_label}</button>"
         )
     if not option_buttons:
         option_buttons.append('<div class="filter-popover-empty">No values loaded</div>')
 
-    first_value = html.escape(selected_value)
+    first_value = html.escape(dashboard_filter_option_label(selected_value))
     return (
         f'<div class="filter-dropdown floating-menu-host" {data_attrs} data-filter-mode="dropdown">'
         f'<button type="button" class="filter-dropdown-trigger" '
@@ -4522,6 +4732,47 @@ def render_dashboard_html(
             border: 1.5px solid #2563eb;
             background: transparent;
             cursor: help;
+          }}
+          .viewpoint-zone-rendered {{
+            background: #ffffff;
+            cursor: default;
+            padding: 0;
+            border-color: #d1d5db;
+          }}
+          .viewpoint-sheet-content {{
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            box-sizing: border-box;
+          }}
+          .viewpoint-sheet-content .sheet-preview-root {{
+            width: 100%;
+            height: 100%;
+            min-height: 100%;
+            margin: 0;
+            padding: 0;
+          }}
+          .viewpoint-sheet-content .js-plotly-plot,
+          .viewpoint-sheet-content .plot-container,
+          .viewpoint-sheet-content .svg-container,
+          .viewpoint-sheet-content .main-svg {{
+            width: 100% !important;
+            height: 100% !important;
+          }}
+          .viewpoint-sheet-content .plotly .main-svg {{
+            position: absolute;
+            top: 0;
+            left: 0;
+          }}
+          .sheet-preview-table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 11px;
+          }}
+          .sheet-render-error {{
+            color: #b91c1c;
+            font-size: 12px;
+            padding: 8px;
           }}
           .formatted-text-zone {{
             position: absolute;
@@ -5066,17 +5317,10 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
 
     active = load_active_workbook() or {}
     active_calibrated = Path(active["calibrated_path"]) if active.get("calibrated_path") else None
-    if active_calibrated and active_calibrated.exists():
-        resolved_active = active_calibrated.resolve()
-        if resolved_active not in {path.resolve() for path in discovered}:
-            discovered = [active_calibrated, *discovered]
-
     default_path = discovered[0]
     if active_calibrated and active_calibrated.exists():
-        default_path = active_calibrated
-    else:
         for candidate in discovered:
-            if candidate.name.startswith("Travel"):
+            if candidate.resolve() == active_calibrated.resolve():
                 default_path = candidate
                 break
 
@@ -5088,17 +5332,23 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
 
     with st.sidebar:
         st.header("Source")
+        if active.get("display_name"):
+            st.caption(f"Active workbook: {active.get('display_name')}")
         calibrated_path = st.selectbox(
             "Calibrated layouts file",
             options=discovered,
-            format_func=lambda p: p.name,
+            format_func=calibrated_layout_option_label,
             index=default_index,
         )
 
         calibrated_file = Path(calibrated_path)
-        combined_file = discover_combined_dashboards_file(calibrated_file)
+        artifacts = resolve_workbook_artifact_paths(calibrated_file, active)
+        combined_file = artifacts.get("combined_path") or discover_combined_dashboards_file(calibrated_file)
         xml_file = discover_workbook_xml_for_calibrated(calibrated_file)
-        quick_filter_names, datasource_catalog, catalog_path, worksheets = load_dashboard_filter_context(calibrated_file)
+        quick_filter_names, datasource_catalog, catalog_path, worksheets = load_dashboard_filter_context(
+            calibrated_file,
+            active_workbook=active,
+        )
         worksheet_filter_index = build_worksheet_filter_index(worksheets)
         layouts = _load_calibrated_layouts_cached(
             str(calibrated_file),
@@ -5107,7 +5357,13 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             xml_file.stat().st_mtime if xml_file else 0.0,
         )
         dashboard_names = [item["dashboard_name"] for item in layouts]
-        name_catalog = _load_name_catalog_for_layouts(Path(calibrated_path))
+        names_csv = artifacts.get("names_csv")
+        if names_csv and names_csv.exists():
+            name_catalog = load_workbook_name_catalog_csv(names_csv)
+        elif active.get("names_csv") and Path(str(active["names_csv"])).exists():
+            name_catalog = load_workbook_name_catalog_csv(Path(str(active["names_csv"])))
+        else:
+            name_catalog = _load_name_catalog_for_layouts(calibrated_file)
 
         if "pending_dashboard" in st.session_state:
             pending = st.session_state.pop("pending_dashboard")
@@ -5132,7 +5388,10 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
                 f"({parsed_count} dataset extract(s))."
             )
         elif catalog_path is None:
-            st.warning("No datasource catalog found beside this calibration file. Filter dropdowns will be empty.")
+            st.warning(
+                "No datasource catalog found for this calibration file. Filter dropdowns will be empty. "
+                "Re-open View Dashboard from Enter Coordinates after upload so the active workbook catalog is saved."
+            )
 
     filter_value_index = (
         _load_filter_value_index(
@@ -5156,6 +5415,15 @@ def run_streamlit_viewer(base_dir: Path | None = None) -> None:
             filter_value_index=filter_value_index,
             worksheet_filter_index=worksheet_filter_index,
             applied_filters=dashboard_applied,
+            workbook_dir=Path(
+                active.get("session_dir")
+                or active.get("workbook_dir")
+                or calibrated_file.parent
+            ),
+            workbook_stem=active.get("stem") or calibrated_file.name.replace("_calibrated_layouts.json", ""),
+            combined_dashboards=json.loads(combined_file.read_text(encoding="utf-8"))
+            if combined_file and combined_file.exists()
+            else None,
         )
         applied_by_dashboard[selected_dashboard] = dict(dashboard.get("applied_filters") or dashboard_applied)
     size = dashboard["dashboard_size_pixels"]

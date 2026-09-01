@@ -287,6 +287,31 @@ def build_worksheet_filter_index(
     return index
 
 
+def build_filter_group_index(
+    worksheets: list[dict[str, Any]] | None,
+) -> dict[str, set[str]]:
+    """
+    Map ``\"{param}::{filter_group}\"`` -> worksheet names that share the wiring.
+
+    Tableau dashboard filters propagate to every worksheet whose ``<filter>`` tag
+    shares the same ``filter-group`` and ``column``/param as the source worksheet.
+    """
+    index: dict[str, set[str]] = {}
+    for worksheet_name, definitions in extract_worksheet_filter_definitions(worksheets).items():
+        for item in definitions:
+            param = str(item.get("param") or "").strip()
+            filter_group = str(item.get("filter_group") or "").strip()
+            if not param or not filter_group:
+                continue
+            key = f"{param}::{filter_group}"
+            index.setdefault(key, set()).add(worksheet_name)
+    return index
+
+
+def filter_group_propagation_key(param: str, filter_group: str) -> str:
+    return f"{param}::{filter_group}"
+
+
 def _iter_worksheet_nodes(node: dict[str, Any]) -> Iterable[dict[str, Any]]:
     yield node
     for child in node.get("children") or []:

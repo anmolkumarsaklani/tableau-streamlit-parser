@@ -5,7 +5,17 @@ let submitting = false;
 let screen = "welcome";
 let workbookLoaded = false;
 
-const SCREENS = ["welcome", "tips", "upload", "datasources", "worksheets", "calibration"];
+let inspectContext = null;
+let inspectBasePrompt = "";
+let inspectPromptBusy = false;
+
+const SCREENS = ["welcome", "tips", "upload", "datasources", "worksheets", "calibration", "inspect"];
+const FILTER_ALL_VALUES = "__ALL_VALUES__";
+const FILTER_ALL_VALUES_LABEL = "(All values)";
+
+function filterOptionLabel(value) {
+  return value === FILTER_ALL_VALUES ? FILTER_ALL_VALUES_LABEL : String(value);
+}
 
 const els = {
   pages: {
@@ -15,6 +25,7 @@ const els = {
     datasources: document.getElementById("page-datasources"),
     worksheets: document.getElementById("page-worksheets"),
     calibration: document.getElementById("page-calibration"),
+    inspect: document.getElementById("page-inspect"),
   },
   navItems: Array.from(document.querySelectorAll(".nav-item")),
   navFootnote: document.getElementById("nav-footnote"),
@@ -62,6 +73,34 @@ const els = {
   wsActions: document.getElementById("ws-actions"),
   wsContinueBtn: document.getElementById("ws-continue-btn"),
   gotoUploadFromWs: document.getElementById("goto-upload-from-ws"),
+  calibrationViewDashboardBtn: document.getElementById("calibration-view-dashboard-btn"),
+  calibrationContinueBtn: document.getElementById("calibration-continue-btn"),
+  inspectEmpty: document.getElementById("inspect-empty"),
+  inspectToolbar: document.getElementById("inspect-toolbar"),
+  inspectLayout: document.getElementById("inspect-layout"),
+  inspectSummaryChip: document.getElementById("inspect-summary-chip"),
+  inspectStatus: document.getElementById("inspect-status"),
+  inspectDashboardSelect: document.getElementById("inspect-dashboard-select"),
+  inspectSheetSelect: document.getElementById("inspect-sheet-select"),
+  inspectAcceptedPill: document.getElementById("inspect-accepted-pill"),
+  inspectViewDescription: document.getElementById("inspect-view-description"),
+  inspectPromptEditor: document.getElementById("inspect-prompt-editor"),
+  inspectResetPromptBtn: document.getElementById("inspect-reset-prompt-btn"),
+  inspectGeneratePromptBtn: document.getElementById("inspect-generate-prompt-btn"),
+  inspectSpecPreview: document.getElementById("inspect-spec-preview"),
+  inspectControls: document.getElementById("inspect-controls"),
+  inspectGenerateBtn: document.getElementById("inspect-generate-btn"),
+  inspectPreviewBtn: document.getElementById("inspect-preview-btn"),
+  inspectCodePreview: document.getElementById("inspect-code-preview"),
+  inspectFeedback: document.getElementById("inspect-feedback"),
+  inspectRefineBtn: document.getElementById("inspect-refine-btn"),
+  inspectAcceptBtn: document.getElementById("inspect-accept-btn"),
+  inspectPreviewFrame: document.getElementById("inspect-preview-frame"),
+  inspectIterationLabel: document.getElementById("inspect-iteration-label"),
+  inspectFinalizeBtn: document.getElementById("inspect-finalize-btn"),
+  inspectFinalActions: document.getElementById("inspect-final-actions"),
+  inspectStreamlitLink: document.getElementById("inspect-streamlit-link"),
+  gotoCalibrationBtn: document.getElementById("goto-calibration-btn"),
 };
 
 let progressTimer = null;
@@ -537,6 +576,8 @@ function updateSidebar() {
       els.navFootnote.textContent = "Review worksheet tags, then continue to Enter Coordinates.";
     } else if (screen === "calibration") {
       els.navFootnote.textContent = "Enter pixel bounds for each dashboard reference sheet.";
+    } else if (screen === "inspect") {
+      els.navFootnote.textContent = "Generate, preview, refine, and accept sheet views.";
     } else {
       els.navFootnote.textContent = "Workbook loaded. Continue through Data Sources and Worksheets Info.";
     }
@@ -548,6 +589,8 @@ function updateSidebar() {
     els.navFootnote.textContent = "Upload a workbook first to parse worksheet tags.";
   } else if (screen === "calibration") {
     els.navFootnote.textContent = "Upload a workbook first to calibrate pixel bounds.";
+  } else if (screen === "inspect") {
+    els.navFootnote.textContent = "Complete coordinate calibration first.";
   } else {
     els.navFootnote.textContent = "Use the sidebar to move between workflow pages.";
   }
@@ -650,6 +693,21 @@ function renderCompleted(state) {
   });
 }
 
+function canContinueToInspectSheets(state) {
+  return Boolean(
+    state.calibration_ready ||
+      state.phase === "inspect_sheets" ||
+      state.phase === "launching" ||
+      (state.inspect && state.inspect.ready)
+  );
+}
+
+function openInspectSheetsPage(state) {
+  els.inspectDashboardSelect.innerHTML = "";
+  renderState(state);
+  showScreen("inspect");
+}
+
 function renderCalibration(state) {
   const ready = state.phase !== "upload";
   els.calibrationEmpty.hidden = ready;
@@ -670,11 +728,21 @@ function renderCalibration(state) {
     els.calibrationStatus.hidden = true;
   }
 
-  if (state.phase === "launching" || (!state.current && state.launched)) {
+  const calibrationDone = canContinueToInspectSheets(state) && !state.current;
+
+  if (calibrationDone) {
     els.currentCard.hidden = true;
-    els.launchCard.hidden = false;
-    if (state.streamlit_url) {
-      els.streamlitLink.href = state.streamlit_url;
+    els.launchCard.hidden = screen !== "calibration";
+    if (els.streamlitLink) {
+      if (state.streamlit_url) {
+        els.streamlitLink.href = state.streamlit_url;
+      }
+      els.streamlitLink.hidden = !state.launched;
+    }
+    if (els.calibrationViewDashboardBtn) {
+      els.calibrationViewDashboardBtn.textContent = state.launched
+        ? "Open Dashboard"
+        : "View Dashboard";
     }
     return;
   }
@@ -683,6 +751,293 @@ function renderCalibration(state) {
   els.currentCard.hidden = false;
   if (state.current) {
     fillCurrent(state.current);
+  }
+}
+
+function syncInspectPromptSize() {
+  const editor = els.inspectPromptEditor;
+  if (!editor) {
+    return;
+  }
+  editor.style.height = "auto";
+  const lineCount = String(editor.value || "").split("\n").length;
+  const minHeight = Math.max(280, Math.min(720, lineCount * 18 + 40));
+  editor.style.height = `${minHeight}px`;
+}
+
+function resetDownstreamInspectFilters(changedNode) {
+  const cards = Array.from(els.inspectControls.querySelectorAll(".inspect-control-card"));
+  const changedCard = changedNode.closest(".inspect-control-card");
+  if (!changedCard) {
+    return;
+  }
+  const startIndex = cards.indexOf(changedCard);
+  if (startIndex < 0) {
+    return;
+  }
+  for (let index = startIndex + 1; index < cards.length; index += 1) {
+    const card = cards[index];
+    const select = card.querySelector("select[data-control-type='filter']");
+    if (!select) {
+      continue;
+    }
+    const allOption = Array.from(select.options).find(
+      (option) => option.value === FILTER_ALL_VALUES || option.value === "All"
+    );
+    if (allOption) {
+      select.value = allOption.value === "All" ? FILTER_ALL_VALUES : allOption.value;
+    }
+  }
+}
+
+function attachInspectControlListeners() {
+  els.inspectControls.querySelectorAll("select, input").forEach((node) => {
+    node.addEventListener("change", () => {
+      if (!inspectContext || !inspectContext.generated_code) {
+        return;
+      }
+      if (node.matches("select[data-control-type='filter']")) {
+        resetDownstreamInspectFilters(node);
+      }
+      previewInspectSheet().catch((error) => {
+        els.inspectStatus.hidden = false;
+        els.inspectStatus.textContent = error.message;
+      });
+    });
+  });
+}
+
+function renderInspectControls(context) {
+  els.inspectControls.innerHTML = "";
+  const controls = [
+    ...(context.filter_controls || []),
+    ...(context.parameter_controls || []),
+  ];
+  if (!controls.length) {
+    const empty = document.createElement("p");
+    empty.className = "ws-empty-note";
+    empty.textContent = "No dashboard filters share a datasource with this sheet.";
+    els.inspectControls.appendChild(empty);
+    return;
+  }
+
+  controls.forEach((control) => {
+    const card = document.createElement("div");
+    card.className = "inspect-control-card";
+    const label = document.createElement("label");
+    const title = document.createElement("span");
+    title.textContent =
+      control.display_name || control.caption || control.field_name || control.param;
+    label.appendChild(title);
+
+    if (control.control_type === "parameter") {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.dataset.controlType = "parameter";
+      input.dataset.param = control.param || "";
+      input.value = control.current_value == null ? "" : String(control.current_value);
+      label.appendChild(input);
+    } else if (control.render_as === "multiselect") {
+      const list = document.createElement("div");
+      list.className = "inspect-checkbox-list";
+      (control.values || []).forEach((value) => {
+        const row = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = value;
+        checkbox.dataset.controlType = "filter";
+        checkbox.dataset.param = control.param || "";
+        const applied = control.applied_values || [];
+        const useAll =
+          applied.length === 1 && applied[0] === FILTER_ALL_VALUES;
+        checkbox.checked = useAll || applied.includes(value);
+        row.append(checkbox, document.createTextNode(filterOptionLabel(value)));
+        list.appendChild(row);
+      });
+      label.appendChild(list);
+    } else {
+      const select = document.createElement("select");
+      select.dataset.controlType = "filter";
+      select.dataset.param = control.param || "";
+      (control.values || []).forEach((value) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = filterOptionLabel(value);
+        const applied = (control.applied_values || [])[0];
+        if (applied === value || (applied === FILTER_ALL_VALUES && value === FILTER_ALL_VALUES)) {
+          option.selected = true;
+        }
+        select.appendChild(option);
+      });
+      label.appendChild(select);
+    }
+    card.appendChild(label);
+    els.inspectControls.appendChild(card);
+  });
+  attachInspectControlListeners();
+}
+
+function collectInspectAppliedValues() {
+  const appliedFilters = {};
+  const appliedParameters = {};
+  els.inspectControls.querySelectorAll("[data-control-type='filter']").forEach((node) => {
+    const param = node.dataset.param || "";
+    if (!param) {
+      return;
+    }
+    if (node.type === "checkbox") {
+      if (!appliedFilters[param]) {
+        appliedFilters[param] = [];
+      }
+      if (node.checked) {
+        appliedFilters[param].push(node.value);
+      }
+      return;
+    }
+    appliedFilters[param] = [node.value];
+  });
+  Object.keys(appliedFilters).forEach((param) => {
+    const card = els.inspectControls.querySelector(`[data-param="${param}"]`)?.closest(".inspect-control-card");
+    const checkboxes = card ? card.querySelectorAll(".filter-option-checkbox, input[type='checkbox'][data-control-type='filter']") : [];
+    if (checkboxes.length) {
+      const selected = appliedFilters[param] || [];
+      if (!selected.length || selected.length >= checkboxes.length) {
+        appliedFilters[param] = [FILTER_ALL_VALUES];
+      }
+    }
+  });
+  els.inspectControls.querySelectorAll("[data-control-type='parameter']").forEach((node) => {
+    const param = node.dataset.param || "";
+    if (param) {
+      appliedParameters[param] = node.value;
+    }
+  });
+  return { appliedFilters, appliedParameters };
+}
+
+function wrapInspectPreviewHtml(fragment) {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;padding:8px;background:#0b1518;color:#e8f0f2;} .sheet-preview-root{width:100%;}</style></head><body>${fragment}</body></html>`;
+}
+
+function renderInspectPreview(context) {
+  const html = context.preview_html;
+  const error = context.preview_error;
+  els.inspectPreviewFrame.innerHTML = "";
+  if (error) {
+    const err = document.createElement("p");
+    err.className = "inspect-preview-empty";
+    err.textContent = error;
+    els.inspectPreviewFrame.appendChild(err);
+    return;
+  }
+  if (!html) {
+    const empty = document.createElement("p");
+    empty.className = "inspect-preview-empty";
+    empty.textContent = "Generate code and run preview to see the chart here.";
+    els.inspectPreviewFrame.appendChild(empty);
+    return;
+  }
+  const iframe = document.createElement("iframe");
+  iframe.className = "inspect-preview-iframe";
+  iframe.title = "Live sheet preview";
+  iframe.sandbox = "allow-scripts allow-same-origin";
+  iframe.srcdoc = wrapInspectPreviewHtml(html);
+  els.inspectPreviewFrame.appendChild(iframe);
+}
+
+function updateInspectFinalizeVisibility(context) {
+  const accepted = Boolean(context && context.accepted);
+  if (els.inspectFinalActions) {
+    els.inspectFinalActions.hidden = !accepted;
+  }
+}
+
+function renderInspectContext(context) {
+  inspectContext = context;
+  inspectBasePrompt = context.base_prompt || context.prompt || "";
+  els.inspectViewDescription.value = context.view_description || "";
+  els.inspectPromptEditor.value = context.prompt || "";
+  syncInspectPromptSize();
+  els.inspectSpecPreview.textContent = JSON.stringify(
+    context.data_points_preview || {},
+    null,
+    2
+  );
+  els.inspectCodePreview.textContent = context.generated_code || "No generated code yet.";
+  els.inspectIterationLabel.textContent = context.iteration
+    ? `Iteration ${context.iteration}`
+    : "";
+  els.inspectAcceptedPill.hidden = !context.accepted;
+  updateInspectFinalizeVisibility(context);
+  renderInspectControls(context);
+  renderInspectPreview(context);
+}
+
+async function loadInspectDashboards(state) {
+  const inspect = state.inspect || {};
+  const dashboards = inspect.dashboards || [];
+  els.inspectDashboardSelect.innerHTML = "";
+  dashboards.forEach((row) => {
+    const option = document.createElement("option");
+    option.value = row.dashboard_name;
+    option.textContent = `${row.dashboard_name} (${row.accepted_count}/${row.sheet_count} accepted)`;
+    els.inspectDashboardSelect.appendChild(option);
+  });
+  if (dashboards.length) {
+    await loadInspectSheets(dashboards[0].dashboard_name);
+  } else {
+    els.inspectSheetSelect.innerHTML = "";
+  }
+}
+
+async function loadInspectSheets(dashboardName) {
+  const response = await fetch(`/api/inspect/dashboards/${encodeURIComponent(dashboardName)}/sheets`);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || "Could not load sheets.");
+  }
+  els.inspectSheetSelect.innerHTML = "";
+  (data.sheets || []).forEach((sheet) => {
+    const option = document.createElement("option");
+    option.value = sheet.sheet_name;
+    option.textContent = sheet.sheet_name;
+    els.inspectSheetSelect.appendChild(option);
+  });
+  if ((data.sheets || []).length) {
+    await loadInspectContext(dashboardName, data.sheets[0].sheet_name);
+  }
+}
+
+async function loadInspectContext(dashboardName, sheetName) {
+  const query = new URLSearchParams({ dashboard: dashboardName, sheet: sheetName });
+  const response = await fetch(`/api/inspect/context?${query.toString()}`);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || "Could not load inspect context.");
+  }
+  renderInspectContext(data);
+}
+
+function renderInspect(state) {
+  const ready = Boolean(state.inspect && state.inspect.ready);
+  els.inspectEmpty.hidden = ready;
+  els.inspectLayout.hidden = !ready;
+  if (!ready) {
+    els.inspectSummaryChip.hidden = true;
+    els.inspectSummaryChip.textContent = "";
+    return;
+  }
+  const inspect = state.inspect || {};
+  els.inspectSummaryChip.hidden = false;
+  els.inspectSummaryChip.textContent = `${inspect.accepted_count || 0} accepted · ${inspect.sheet_count || 0} sheets`;
+  if (state.streamlit_url && els.inspectStreamlitLink) {
+    els.inspectStreamlitLink.href = state.streamlit_url;
+  }
+  if (!els.inspectDashboardSelect.options.length) {
+    loadInspectDashboards(state).catch((error) => {
+      els.inspectStatus.hidden = false;
+      els.inspectStatus.textContent = error.message;
+    });
   }
 }
 
@@ -706,23 +1061,38 @@ function renderState(state) {
   renderDatasources(state);
   renderWorksheets(state);
   renderCalibration(state);
+  renderInspect(state);
   updateSidebar();
 }
 
 async function fetchState() {
   const response = await fetch("/api/state");
-  const state = await response.json();
+  const state = await readJsonResponse(response);
   renderState(state);
   if (screen !== "welcome") {
     return;
   }
   if (state.phase === "calibrating" || state.phase === "launching") {
     showScreen("calibration");
+  } else if (state.phase === "inspect_sheets") {
+    showScreen("inspect");
   } else if (state.phase === "worksheets") {
     showScreen("worksheets");
   } else if (state.phase !== "upload") {
     showScreen("datasources");
   }
+}
+
+async function readJsonResponse(response) {
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    return response.json();
+  }
+  const text = await response.text();
+  if (text.trim().startsWith("<!doctype") || text.trim().startsWith("<html")) {
+    throw new Error("Upload failed due to a server error. Restart the calibration studio and try again.");
+  }
+  throw new Error(text.slice(0, 240) || "Unexpected server response.");
 }
 
 async function uploadFile(file) {
@@ -733,7 +1103,7 @@ async function uploadFile(file) {
   body.append("file", file);
   try {
     const response = await fetch("/api/upload", { method: "POST", body });
-    const state = await response.json();
+    const state = await readJsonResponse(response);
     if (!response.ok) {
       els.uploadStatus.hidden = false;
       els.uploadStatus.textContent = state.error || "Upload failed.";
@@ -788,6 +1158,318 @@ async function continueToCalibration() {
   }
 }
 
+async function viewCalibrationDashboard() {
+  showVeil("Preparing Streamlit dashboard...");
+  try {
+    const response = await fetch("/api/calibration/view-dashboard", { method: "POST" });
+    const state = await readJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(state.error || "Could not launch dashboard.");
+    }
+    renderState(state);
+    if (state.streamlit_url) {
+      window.open(state.streamlit_url, "_blank", "noopener,noreferrer");
+    }
+  } catch (error) {
+    els.calibrationStatus.hidden = false;
+    els.calibrationStatus.textContent = error.message;
+  } finally {
+    hideVeil();
+  }
+}
+
+async function continueToInspectSheets() {
+  try {
+    const response = await fetch("/api/calibration/continue", { method: "POST" });
+    const state = await readJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(state.error || "Could not continue.");
+    }
+    openInspectSheetsPage(state);
+  } catch (error) {
+    try {
+      const fallbackResponse = await fetch("/api/state");
+      const fallbackState = await readJsonResponse(fallbackResponse);
+      if (canContinueToInspectSheets(fallbackState)) {
+        openInspectSheetsPage(fallbackState);
+        return;
+      }
+    } catch (fallbackError) {
+      // Fall through to the primary error message.
+    }
+    els.calibrationStatus.hidden = false;
+    els.calibrationStatus.textContent = error.message;
+  }
+}
+
+async function saveInspectSessionFields() {
+  if (!inspectContext || inspectPromptBusy) {
+    return;
+  }
+  await fetch("/api/inspect/prompt", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      dashboard_name: inspectContext.dashboard_name,
+      sheet_name: inspectContext.sheet_name,
+      prompt: els.inspectPromptEditor.value,
+      view_description: els.inspectViewDescription.value,
+    }),
+  });
+  inspectContext.view_description = els.inspectViewDescription.value;
+}
+
+async function applyInspectPrompt(prompt, meta = {}) {
+  const nextPrompt = String(prompt || "");
+  inspectContext = inspectContext || {};
+  inspectContext.prompt = nextPrompt;
+  if (els.inspectPromptEditor) {
+    els.inspectPromptEditor.value = nextPrompt;
+    syncInspectPromptSize();
+    els.inspectPromptEditor.classList.add("prompt-updated");
+    window.setTimeout(() => {
+      els.inspectPromptEditor.classList.remove("prompt-updated");
+    }, 1200);
+    els.inspectPromptEditor.focus();
+    els.inspectPromptEditor.scrollTop = 0;
+  }
+  if (inspectContext.dashboard_name && inspectContext.sheet_name) {
+    await fetch("/api/inspect/prompt", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        prompt: nextPrompt,
+        view_description: els.inspectViewDescription.value,
+      }),
+    });
+  }
+  els.inspectStatus.hidden = false;
+  if (meta.warning) {
+    els.inspectStatus.textContent = `Prompt updated (${meta.source || "local"}). ${meta.warning}`;
+  } else if (meta.source === "llm") {
+    els.inspectStatus.textContent = `Prompt updated from LLM (${nextPrompt.length} chars). Review it, then click Send to LLM.`;
+  } else if (meta.source === "local_fallback") {
+    els.inspectStatus.textContent = meta.prompt_changed
+      ? `Prompt updated from local template (${nextPrompt.length} chars). LLM was not used.`
+      : `Prompt unchanged — local template matches the current text. Check ZLLAMA settings in app/.env if you expected an LLM rewrite.`;
+  } else {
+    els.inspectStatus.textContent = `Prompt updated (${nextPrompt.length} chars). Review it, then click Send to LLM.`;
+  }
+}
+
+async function generateStrictInspectPrompt() {
+  if (!inspectContext || !inspectContext.dashboard_name || !inspectContext.sheet_name) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = "Select a dashboard and sheet before generating a prompt.";
+    return;
+  }
+  inspectPromptBusy = true;
+  if (els.inspectGeneratePromptBtn) {
+    els.inspectGeneratePromptBtn.disabled = true;
+  }
+  showVeil("Generating prompt via LLM...");
+  try {
+    const response = await fetch("/api/inspect/generate-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        view_description: els.inspectViewDescription.value,
+        base_prompt: inspectBasePrompt || inspectContext.prompt || els.inspectPromptEditor.value,
+      }),
+    });
+    const data = await readJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(data.error || "Could not generate prompt.");
+    }
+    if (!data.prompt) {
+      throw new Error("Server returned an empty prompt.");
+    }
+    if (data.base_prompt) {
+      inspectBasePrompt = data.base_prompt;
+    }
+    await applyInspectPrompt(data.prompt, {
+      source: data.source,
+      warning: data.warning,
+      prompt_changed: data.prompt_changed,
+    });
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  } finally {
+    inspectPromptBusy = false;
+    if (els.inspectGeneratePromptBtn) {
+      els.inspectGeneratePromptBtn.disabled = false;
+    }
+    hideVeil();
+  }
+}
+
+async function generateInspectCode() {
+  if (!inspectContext) {
+    return;
+  }
+  showVeil("Sending prompt to LLM...");
+  try {
+    await saveInspectSessionFields();
+    const response = await fetch("/api/inspect/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        view_description: els.inspectViewDescription.value,
+        prompt: els.inspectPromptEditor.value,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || "LLM generation failed.");
+    }
+    inspectContext.generated_code = data.generated_code;
+    inspectContext.iteration = data.iteration;
+    els.inspectCodePreview.textContent = data.generated_code || "";
+    els.inspectIterationLabel.textContent = `Iteration ${data.iteration || 0}`;
+    await previewInspectSheet(data.generated_code);
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  } finally {
+    hideVeil();
+  }
+}
+
+async function previewInspectSheet(codeOverride) {
+  if (!inspectContext) {
+    return;
+  }
+  const { appliedFilters, appliedParameters } = collectInspectAppliedValues();
+  const response = await fetch("/api/inspect/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      dashboard_name: inspectContext.dashboard_name,
+      sheet_name: inspectContext.sheet_name,
+      code: codeOverride || inspectContext.generated_code || els.inspectCodePreview.textContent,
+      applied_filters: appliedFilters,
+      applied_parameters: appliedParameters,
+    }),
+  });
+  const data = await readJsonResponse(response);
+  if (!response.ok) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = data.error || "Preview failed.";
+    return;
+  }
+  inspectContext.preview_html = data.html;
+  inspectContext.preview_error = data.error;
+  renderInspectPreview(inspectContext);
+}
+
+async function refineInspectSheet() {
+  if (!inspectContext) {
+    return;
+  }
+  const feedback = els.inspectFeedback.value.trim();
+  if (!feedback) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = "Enter feedback before sending to the LLM.";
+    return;
+  }
+  showVeil("Sending feedback to LLM...");
+  try {
+    const { appliedFilters, appliedParameters } = collectInspectAppliedValues();
+    const response = await fetch("/api/inspect/refine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        feedback,
+        code: inspectContext.generated_code,
+        applied_filters: appliedFilters,
+        applied_parameters: appliedParameters,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || "Refine request failed.");
+    }
+    inspectContext.generated_code = data.generated_code;
+    inspectContext.iteration = data.iteration;
+    inspectContext.preview_html = data.preview_html;
+    inspectContext.preview_error = data.preview_error;
+    els.inspectCodePreview.textContent = data.generated_code || "";
+    els.inspectIterationLabel.textContent = `Iteration ${data.iteration || 0}`;
+    renderInspectPreview(inspectContext);
+    els.inspectFeedback.value = "";
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  } finally {
+    hideVeil();
+  }
+}
+
+async function acceptInspectSheet() {
+  if (!inspectContext) {
+    return;
+  }
+  showVeil("Accepting sheet view...");
+  try {
+    const response = await fetch("/api/inspect/accept", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboard_name: inspectContext.dashboard_name,
+        sheet_name: inspectContext.sheet_name,
+        code: inspectContext.generated_code || els.inspectCodePreview.textContent,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || "Could not accept sheet view.");
+    }
+    inspectContext.accepted = true;
+    els.inspectAcceptedPill.hidden = false;
+    updateInspectFinalizeVisibility(inspectContext);
+    const state = await (await fetch("/api/state")).json();
+    renderState(state);
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  } finally {
+    hideVeil();
+  }
+}
+
+async function finalizeInspectAndLaunch(openTab = false) {
+  showVeil(openTab ? "Opening Streamlit viewer..." : "Launching Streamlit viewer...");
+  try {
+    const response = await fetch("/api/inspect/finalize", { method: "POST" });
+    const state = await readJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(state.error || "Could not launch viewer.");
+    }
+    renderState(state);
+    showScreen("inspect");
+    if (openTab) {
+      const url = state.streamlit_url || els.inspectStreamlitLink?.href || "http://localhost:8501";
+      window.setTimeout(() => {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }, 1200);
+    }
+  } catch (error) {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  } finally {
+    hideVeil();
+  }
+}
+
 async function submitCurrent() {
   if (submitting || !currentName || els.submitBtn.hidden) {
     return;
@@ -807,7 +1489,7 @@ async function submitCurrent() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const state = await response.json();
+    const state = await readJsonResponse(response);
     if (!response.ok) {
       els.calibrationStatus.hidden = false;
       els.calibrationStatus.textContent = state.error || "Could not save calibration.";
@@ -815,6 +1497,10 @@ async function submitCurrent() {
     }
     delete drafts[currentName];
     currentName = null;
+    if (canContinueToInspectSheets(state)) {
+      openInspectSheetsPage(state);
+      return;
+    }
     renderState(state);
   } finally {
     submitting = false;
@@ -857,12 +1543,59 @@ els.gotoUploadFromDs.addEventListener("click", () => showScreen("upload"));
 els.gotoUploadFromWs.addEventListener("click", () => showScreen("upload"));
 els.dsContinueBtn.addEventListener("click", continueToWorksheets);
 els.wsContinueBtn.addEventListener("click", continueToCalibration);
+if (els.calibrationViewDashboardBtn) {
+  els.calibrationViewDashboardBtn.addEventListener("click", viewCalibrationDashboard);
+}
+els.calibrationContinueBtn.addEventListener("click", continueToInspectSheets);
+els.gotoCalibrationBtn.addEventListener("click", () => showScreen("calibration"));
+els.inspectDashboardSelect.addEventListener("change", () => {
+  loadInspectSheets(els.inspectDashboardSelect.value).catch((error) => {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  });
+});
+els.inspectSheetSelect.addEventListener("change", () => {
+  loadInspectContext(els.inspectDashboardSelect.value, els.inspectSheetSelect.value).catch((error) => {
+    els.inspectStatus.hidden = false;
+    els.inspectStatus.textContent = error.message;
+  });
+});
+els.inspectResetPromptBtn.addEventListener("click", () => {
+  els.inspectPromptEditor.value = inspectBasePrompt || "";
+  syncInspectPromptSize();
+});
+if (els.inspectGeneratePromptBtn) {
+  els.inspectGeneratePromptBtn.addEventListener("click", generateStrictInspectPrompt);
+}
+els.inspectGenerateBtn.addEventListener("click", generateInspectCode);
+els.inspectPreviewBtn.addEventListener("click", () => previewInspectSheet());
+els.inspectRefineBtn.addEventListener("click", refineInspectSheet);
+els.inspectAcceptBtn.addEventListener("click", acceptInspectSheet);
+els.inspectFinalizeBtn.addEventListener("click", () => finalizeInspectAndLaunch(false));
+if (els.inspectStreamlitLink) {
+  els.inspectStreamlitLink.addEventListener("click", (event) => {
+    event.preventDefault();
+    finalizeInspectAndLaunch(true);
+  });
+}
+els.inspectPromptEditor.addEventListener("input", syncInspectPromptSize);
+els.inspectPromptEditor.addEventListener("blur", () => {
+  if (!inspectPromptBusy) {
+    saveInspectSessionFields();
+  }
+});
+els.inspectViewDescription.addEventListener("blur", saveInspectSessionFields);
 
 els.navItems.forEach((button) => {
   button.addEventListener("click", () => {
     const target = button.dataset.screen;
     showScreen(target);
-    if (target === "calibration" || target === "datasources" || target === "worksheets") {
+    if (
+      target === "calibration" ||
+      target === "datasources" ||
+      target === "worksheets" ||
+      target === "inspect"
+    ) {
       fetchState();
     }
   });

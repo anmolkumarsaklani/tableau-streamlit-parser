@@ -659,15 +659,39 @@ code {
   font-size: 24px;
 }
 
-.launch-card a {
+.launch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.launch-actions .next-btn {
+  margin-top: 0;
+}
+
+.launch-btn-secondary {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--mist);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.launch-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.launch-streamlit-link {
   display: inline-block;
-  margin-top: 16px;
-  color: var(--ink);
-  background: var(--accent);
+  margin-top: 14px;
+  color: var(--green);
+  font-size: 13px;
   text-decoration: none;
-  padding: 10px 16px;
-  border-radius: 999px;
-  font-weight: 600;
+}
+
+.launch-streamlit-link:hover {
+  text-decoration: underline;
 }
 
 .veil {
@@ -1157,6 +1181,315 @@ code {
 
 .worksheets-empty {
   display: block;
+  color: var(--muted);
+}
+
+.inspect-page .cal-card {
+  width: min(1280px, 100%);
+}
+
+.inspect-summary-chip,
+.inspect-status-pill {
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.12);
+  color: #9ef7df;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.inspect-toolbar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(220px, 1fr)) auto;
+  gap: 16px;
+  align-items: end;
+  margin-bottom: 4px;
+}
+
+.inspect-layout {
+  display: grid;
+  gap: 18px;
+  width: 100%;
+}
+
+.inspect-row {
+  width: 100%;
+}
+
+.inspect-split-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.inspect-half {
+  min-width: 0;
+}
+
+.inspect-block {
+  margin-bottom: 0;
+}
+
+.inspect-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.inspect-block-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inspect-block h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.inspect-optional-label {
+  color: rgba(184, 239, 230, 0.62);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.inspect-field-hint {
+  margin: 0 0 10px;
+  color: rgba(184, 239, 230, 0.72);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inspect-view-description {
+  min-height: 96px;
+}
+
+.inspect-prompt-editor.prompt-updated {
+  box-shadow: 0 0 0 2px rgba(155, 231, 222, 0.45);
+}
+
+.inspect-prompt-editor {
+  min-height: 320px;
+  max-height: 720px;
+}
+
+.inspect-feedback {
+  min-height: 120px;
+}
+
+.inspect-view-description,
+.inspect-prompt-editor,
+.inspect-feedback {
+  width: 100%;
+  resize: vertical;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(4, 10, 12, 0.82);
+  color: #d7fff8;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.inspect-spec-preview,
+.inspect-code-preview {
+  min-height: 320px;
+  max-height: 520px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(4, 10, 12, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #b8efe6;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.inspect-code-wide {
+  min-height: 220px;
+  max-height: none;
+}
+
+.inspect-select-field {
+  display: grid;
+  gap: 6px;
+}
+
+.inspect-select-field span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inspect-select-field select {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(8, 16, 20, 0.72);
+  color: var(--text);
+}
+
+.inspect-controls {
+  display: grid;
+  gap: 10px;
+}
+
+.inspect-control-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.inspect-control-card label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.inspect-control-card select,
+.inspect-control-card input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(8, 16, 20, 0.72);
+  color: var(--text);
+}
+
+.inspect-checkbox-list {
+  display: grid;
+  gap: 6px;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.inspect-checkbox-list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inspect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 0;
+}
+
+.inspect-actions-primary,
+.inspect-actions-secondary {
+  justify-content: flex-start;
+}
+
+.inspect-btn {
+  margin-top: 0;
+  height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--ink);
+  font-family: Manrope, sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.inspect-btn:hover {
+  filter: brightness(1.05);
+}
+
+.inspect-final-actions .inspect-btn {
+  min-width: 220px;
+}
+
+.ghost-btn {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  cursor: pointer;
+  font-family: Manrope, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.inspect-preview-block {
+  position: static;
+}
+
+.inspect-preview-frame {
+  min-height: 460px;
+  max-height: none;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0b1518;
+  color: #e8f0f2;
+  padding: 0;
+}
+
+.inspect-preview-iframe {
+  width: 100%;
+  min-height: 460px;
+  height: 520px;
+  border: 0;
+  background: #0b1518;
+}
+
+.inspect-preview-empty {
+  color: #6b7280;
+  padding: 24px;
+  text-align: center;
+}
+
+.inspect-preview-fit-width {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.inspect-preview-entire-view {
+  overflow: hidden;
+}
+
+.inspect-iteration-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inspect-final-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 1100px) {
+  .inspect-split-row,
+  .inspect-toolbar {
+    grid-template-columns: 1fr;
+  }
+}
+
+.inspect-final-actions a {
+  color: #8efde2;
+}
+
+.inspect-empty {
   color: var(--muted);
 }
 
