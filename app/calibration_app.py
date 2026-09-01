@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
 
 from json_utils import sanitize_for_json
 from parse_tableau_pipeline import (
@@ -36,9 +37,9 @@ from paths import (
 )
 from sheet_inspect_service import (
     accept_sheet_view,
-    augment_initial_render_prompt,
     build_inspect_context,
     execute_sheet_preview,
+    execute_sheet_preview_with_repair,
     list_dashboard_sheets,
     list_inspect_dashboards,
     load_accepted_registry,
@@ -61,6 +62,20 @@ app = Flask(
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024 * 1024
 
 _lock = threading.Lock()
+
+
+@app.errorhandler(HTTPException)
+def _api_http_errors(exc: HTTPException):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": exc.description or str(exc)}), exc.code
+    return exc
+
+
+@app.errorhandler(Exception)
+def _api_uncaught_errors(exc: Exception):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": str(exc) or "Server error."}), 500
+    raise exc
 
 
 @dataclass
@@ -383,6 +398,13 @@ def _artifact_root() -> Path:
     if STATE.workbook_dir is None:
         raise RuntimeError("Workbook is not ready to calibrate.")
     return STATE.workbook_dir
+
+
+def _inspect_workbook_refs() -> dict[str, Any]:
+    return {
+        "workbook_dir": _artifact_root(),
+        "stem": STATE.stem,
+    }
 
 
 def _resolve_existing_artifact(
@@ -710,6 +732,7 @@ def api_inspect_context():
                 applied_filters=session.get("applied_filters"),
                 applied_parameters=session.get("applied_parameters"),
                 prompt_override=session.get("prompt"),
+                **_inspect_workbook_refs(),
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 404
@@ -729,6 +752,62 @@ def api_inspect_prompt():
         session["prompt"] = prompt
         session["view_description"] = view_description
         return jsonify({"ok": True, "session_key": session_key})
+
+
+@app.post("/api/inspect/interpret-view")
+def api_inspect_interpret_view():
+    """Interpret view description into compact directives (intent agent)."""
+    payload = request.get_json(silent=True) or {}
+    dashboard_name = str(payload.get("dashboard_name") or "").strip()
+    sheet_name = str(payload.get("sheet_name") or "").strip()
+    view_description = str(payload.get("view_description") or "").strip()
+    if not dashboard_name or not sheet_name:
+        return jsonify({"error": "Dashboard and sheet are required."}), 400
+    if not view_description:
+        return jsonify({"user_directive": None, "ok": True})
+
+    with _lock:
+        if not STATE.sheet_render_package:
+            return jsonify({"error": "Sheet render specs are not loaded."}), 400
+        sheet = next(
+            (
+                item
+                for item in STATE.sheet_render_package.get("sheets") or []
+                if item.get("sheet_name") == sheet_name
+            ),
+            None,
+        )
+        if sheet is None:
+            return jsonify({"error": "Unknown sheet."}), 404
+        from sheet_render_spec import enrich_sheet_spec_for_inspect
+        from sheet_inspect_agents import interpret_view_directive
+
+        enriched = enrich_sheet_spec_for_inspect(
+            sheet,
+            dashboard_name=dashboard_name,
+            sheet_name=sheet_name,
+            datasource_catalog=STATE.datasource_catalog,
+            combined_dashboards=_combined_dashboards(),
+            worksheets_parsed=_worksheets_parsed(),
+            **_inspect_workbook_refs(),
+        )
+        session_key = sheet_session_key(dashboard_name, sheet_name)
+
+    try:
+        user_directive = interpret_view_directive(
+            view_description,
+            sheet_spec=enriched,
+            env_path=APP_DIR / ".env",
+        )
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    with _lock:
+        session = STATE.inspect_sessions.setdefault(session_key, {})
+        session["view_description"] = view_description
+        if user_directive:
+            session["user_directive"] = user_directive
+        return jsonify(sanitize_for_json({"ok": True, "user_directive": user_directive}))
 
 
 @app.post("/api/inspect/generate-prompt")
@@ -761,6 +840,7 @@ def api_inspect_generate_prompt():
             datasource_catalog=STATE.datasource_catalog,
             combined_dashboards=_combined_dashboards(),
             worksheets_parsed=_worksheets_parsed(),
+            **_inspect_workbook_refs(),
         )
         session_key = sheet_session_key(dashboard_name, sheet_name)
         session = STATE.inspect_sessions.get(session_key) or {}
@@ -773,10 +853,21 @@ def api_inspect_generate_prompt():
         )
         parser_base_prompt = str(enriched.get("render_prompt") or "")
 
+    priority_directive = None
+    if view_description.strip():
+        from sheet_inspect_agents import interpret_view_directive
+
+        priority_directive = interpret_view_directive(
+            view_description,
+            sheet_spec=enriched,
+            env_path=APP_DIR / ".env",
+        )
+
     prompt, source, warning = generate_render_prompt_via_zllama(
         enriched_spec=enriched,
         base_prompt=base_prompt,
         view_description=view_description or None,
+        priority_directive=priority_directive,
         env_path=APP_DIR / ".env",
     )
     prompt_changed = prompt.strip() != base_prompt.strip()
@@ -786,6 +877,8 @@ def api_inspect_generate_prompt():
         session["prompt"] = prompt
         if view_description:
             session["view_description"] = view_description
+        if priority_directive:
+            session["user_directive"] = priority_directive
         return jsonify(
             sanitize_for_json(
                 {
@@ -795,6 +888,7 @@ def api_inspect_generate_prompt():
                     "source": source,
                     "warning": warning,
                     "prompt_changed": prompt_changed,
+                    "user_directive": priority_directive,
                 }
             )
         )
@@ -828,27 +922,56 @@ def api_inspect_generate():
             None,
         )
         if not prompt and sheet:
-            from sheet_render_spec import enrich_sheet_spec_for_inspect
+            prompt = str(sheet.get("render_prompt") or "")
+        datasource_catalog = STATE.datasource_catalog
+        combined_dashboards = _combined_dashboards()
+        worksheets_parsed = _worksheets_parsed()
+        cached_directive = str(session.get("user_directive") or "")
 
+    from sheet_inspect_agents import build_priority_codegen_prompt, interpret_view_directive
+    from sheet_render_spec import enrich_sheet_spec_for_inspect, generate_sheet_code_via_zllama
+
+    user_directive = None
+    if view_description.strip() and sheet:
+        try:
+            enriched_for_agent = enrich_sheet_spec_for_inspect(
+                sheet,
+                dashboard_name=dashboard_name,
+                sheet_name=sheet_name,
+                datasource_catalog=datasource_catalog,
+                combined_dashboards=combined_dashboards,
+                worksheets_parsed=worksheets_parsed,
+                **_inspect_workbook_refs(),
+            )
+            user_directive = interpret_view_directive(
+                view_description,
+                sheet_spec=enriched_for_agent,
+                env_path=APP_DIR / ".env",
+            )
+        except Exception as exc:
+            return jsonify({"error": f"View description interpretation failed: {exc}"}), 500
+    elif cached_directive:
+        user_directive = cached_directive
+
+    if not prompt and sheet:
+        try:
             enriched = enrich_sheet_spec_for_inspect(
                 sheet,
                 dashboard_name=dashboard_name,
                 sheet_name=sheet_name,
-                datasource_catalog=STATE.datasource_catalog,
-                combined_dashboards=_combined_dashboards(),
-                worksheets_parsed=_worksheets_parsed(),
+                datasource_catalog=datasource_catalog,
+                combined_dashboards=combined_dashboards,
+                worksheets_parsed=worksheets_parsed,
+                **_inspect_workbook_refs(),
             )
-            prompt = str(enriched.get("render_prompt") or "")
-        elif not prompt:
-            prompt = str((sheet or {}).get("render_prompt") or "")
-        llm_prompt = prompt
-        if int(session.get("iteration") or 0) == 0:
-            llm_prompt = augment_initial_render_prompt(
-                prompt,
-                view_description or None,
-            )
+            prompt = str(enriched.get("render_prompt") or prompt)
+        except Exception as exc:
+            return jsonify({"error": f"Could not load sheet render prompt: {exc}"}), 500
 
-    from sheet_render_spec import generate_sheet_code_via_zllama
+    llm_prompt = build_priority_codegen_prompt(
+        compact_directive=user_directive,
+        technical_prompt=prompt,
+    )
 
     try:
         code = generate_sheet_code_via_zllama(llm_prompt, env_path=APP_DIR / ".env")
@@ -859,6 +982,8 @@ def api_inspect_generate():
         session = STATE.inspect_sessions.setdefault(session_key, {})
         if view_description:
             session["view_description"] = view_description
+        if user_directive:
+            session["user_directive"] = user_directive
         session["prompt"] = prompt
         session["code"] = code
         session["iteration"] = int(session.get("iteration") or 0) + 1
@@ -870,6 +995,7 @@ def api_inspect_generate():
                     "session_key": session_key,
                     "generated_code": code,
                     "iteration": session["iteration"],
+                    "user_directive": user_directive,
                 }
             )
         )
@@ -899,6 +1025,7 @@ def api_inspect_preview():
             datasource_catalog=STATE.datasource_catalog,
             combined_dashboards=_combined_dashboards(),
             worksheets_parsed=_worksheets_parsed(),
+            **_inspect_workbook_refs(),
         )
         session_key = sheet_session_key(dashboard_name, sheet_name)
         session = STATE.inspect_sessions.setdefault(session_key, {})
@@ -906,15 +1033,32 @@ def api_inspect_preview():
             code = str(session.get("code") or "")
         session["applied_filters"] = applied_filters
         session["applied_parameters"] = applied_parameters
-        preview = execute_sheet_preview(
-            code,
-            sheet_spec=enriched_spec,
-            datasource_catalog=STATE.datasource_catalog,
-            applied_filters=applied_filters,
-            applied_parameters=applied_parameters,
-        )
+        auto_repair = bool(payload.get("auto_repair", True))
+        max_repairs = int(payload.get("max_repairs") or 1)
+        if auto_repair and code:
+            preview = execute_sheet_preview_with_repair(
+                code,
+                sheet_spec=enriched_spec,
+                datasource_catalog=STATE.datasource_catalog,
+                applied_filters=applied_filters,
+                applied_parameters=applied_parameters,
+                max_repairs=max_repairs,
+                env_path=APP_DIR / ".env",
+            )
+            if preview.get("generated_code"):
+                code = str(preview.get("generated_code") or code)
+        else:
+            preview = execute_sheet_preview(
+                code,
+                sheet_spec=enriched_spec,
+                datasource_catalog=STATE.datasource_catalog,
+                applied_filters=applied_filters,
+                applied_parameters=applied_parameters,
+            )
         session["preview_html"] = preview.get("html")
         session["preview_error"] = preview.get("error")
+        if preview.get("agent_notes"):
+            session["agent_notes"] = preview.get("agent_notes")
         if code:
             session["code"] = code
         return jsonify(sanitize_for_json(preview))
@@ -946,13 +1090,14 @@ def api_inspect_refine():
             datasource_catalog=STATE.datasource_catalog,
             combined_dashboards=_combined_dashboards(),
             worksheets_parsed=_worksheets_parsed(),
+            **_inspect_workbook_refs(),
         )
         session_key = sheet_session_key(dashboard_name, sheet_name)
         session = STATE.inspect_sessions.get(session_key) or {}
         current_code = str(session.get("code") or payload.get("code") or "")
 
     try:
-        code = refine_sheet_code_via_zllama(
+        code, refine_directive = refine_sheet_code_via_zllama(
             sheet_spec=enriched_spec,
             current_code=current_code,
             feedback=feedback,
@@ -967,15 +1112,24 @@ def api_inspect_refine():
         session["iteration"] = int(session.get("iteration") or 0) + 1
         session["applied_filters"] = applied_filters
         session["applied_parameters"] = applied_parameters
-        preview = execute_sheet_preview(
+        if refine_directive:
+            session["refine_directive"] = refine_directive
+        preview = execute_sheet_preview_with_repair(
             code,
             sheet_spec=enriched_spec,
             datasource_catalog=STATE.datasource_catalog,
             applied_filters=applied_filters,
             applied_parameters=applied_parameters,
+            max_repairs=1,
+            env_path=APP_DIR / ".env",
         )
+        if preview.get("generated_code"):
+            code = str(preview.get("generated_code") or code)
+            session["code"] = code
         session["preview_html"] = preview.get("html")
         session["preview_error"] = preview.get("error")
+        if preview.get("agent_notes"):
+            session["agent_notes"] = preview.get("agent_notes")
         return jsonify(
             sanitize_for_json(
                 {
@@ -983,6 +1137,10 @@ def api_inspect_refine():
                     "iteration": session["iteration"],
                     "preview_html": preview.get("html"),
                     "preview_error": preview.get("error"),
+                    "refine_directive": refine_directive,
+                    "repair_attempts": preview.get("repair_attempts"),
+                    "agent_note": preview.get("agent_note"),
+                    "agent_notes": preview.get("agent_notes"),
                 }
             )
         )
