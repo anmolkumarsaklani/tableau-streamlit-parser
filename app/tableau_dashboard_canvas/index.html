@@ -35,6 +35,25 @@
 
       var activeFloatingMenu = null;
       var lastFrameHeight = 0;
+      var FILTER_ALL_VALUES = "__ALL_VALUES__";
+      var FILTER_ALL_VALUES_LABEL = "(All values)";
+
+      function isNoFilterSelection(values) {
+        if (!values || !values.length) {
+          return true;
+        }
+        if (values.length === 1) {
+          return values[0] === FILTER_ALL_VALUES;
+        }
+        return false;
+      }
+
+      function filterSelectionLabel(values) {
+        if (isNoFilterSelection(values)) {
+          return FILTER_ALL_VALUES_LABEL;
+        }
+        return values[0] || FILTER_ALL_VALUES_LABEL;
+      }
 
       function syncFrameHeight(preferredHeight) {
         const parsed = Number(preferredHeight);
@@ -97,14 +116,14 @@
         }
         if (host.classList.contains("filter-checkdropdown")) {
           const total = host.querySelectorAll(".filter-option-checkbox").length;
-          if (!selectedValues.length || selectedValues.length >= total) {
-            triggerText.textContent = "(All)";
+          if (!selectedValues.length || selectedValues.length >= total || isNoFilterSelection(selectedValues)) {
+            triggerText.textContent = FILTER_ALL_VALUES_LABEL;
           } else {
             triggerText.textContent = "(" + selectedValues.length + ")";
           }
           return;
         }
-        triggerText.textContent = selectedValues[0] || "(All)";
+        triggerText.textContent = filterSelectionLabel(selectedValues);
       }
 
       function readAppliedFilterValues(wrapper) {
@@ -203,7 +222,7 @@
                 ".filter-trigger-text, .paramctrl-trigger-text"
               );
               if (triggerText) {
-                triggerText.textContent = value;
+                triggerText.textContent = filterSelectionLabel([value]);
               }
               closeFloatingMenu();
               if (host.classList.contains("filter-dropdown")) {
@@ -235,9 +254,14 @@
               host.querySelectorAll(".filter-option-checkbox:checked").forEach(function (checkbox) {
                 selected.push(checkbox.value);
               });
+              const total = host.querySelectorAll(".filter-option-checkbox").length;
+              const payload =
+                !selected.length || selected.length >= total
+                  ? [FILTER_ALL_VALUES]
+                  : selected;
 
               closeFloatingMenu();
-              emitFilterApply(host, selected);
+              emitFilterApply(host, payload);
             });
           }
         });
@@ -282,8 +306,41 @@
         Array.from(parsed.body.childNodes).forEach(function (node) {
           root.appendChild(document.importNode(node, true));
         });
-        initParamControls();
-        initFilterControls();
+        executeEmbeddedScripts(root).then(function () {
+          initParamControls();
+          initFilterControls();
+        });
+      }
+
+      function executeEmbeddedScripts(container) {
+        if (!container) {
+          return Promise.resolve();
+        }
+        const scripts = Array.from(container.querySelectorAll("script"));
+        if (!scripts.length) {
+          return Promise.resolve();
+        }
+        let chain = Promise.resolve();
+        scripts.forEach(function (oldScript) {
+          chain = chain.then(function () {
+            return new Promise(function (resolve) {
+              const newScript = document.createElement("script");
+              Array.from(oldScript.attributes).forEach(function (attr) {
+                newScript.setAttribute(attr.name, attr.value);
+              });
+              newScript.textContent = oldScript.textContent;
+              if (newScript.src) {
+                newScript.onload = resolve;
+                newScript.onerror = resolve;
+              }
+              oldScript.parentNode.replaceChild(newScript, oldScript);
+              if (!newScript.src) {
+                resolve();
+              }
+            });
+          });
+        });
+        return chain;
       }
 
       function onRender(event) {
