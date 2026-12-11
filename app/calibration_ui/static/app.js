@@ -1332,7 +1332,7 @@ async function applyInspectPrompt(prompt, meta = {}) {
   } else if (meta.source === "local_fallback") {
     els.inspectStatus.textContent = meta.prompt_changed
       ? `Prompt updated from local template (${nextPrompt.length} chars). LLM was not used.`
-      : `Prompt unchanged — local template matches the current text. Check ZLLAMA settings in app/.env if you expected an LLM rewrite.`;
+      : `Prompt unchanged — local template matches the current text. Check LLM settings in app/.env if you expected an LLM rewrite.`;
   } else {
     els.inspectStatus.textContent = `Prompt updated (${nextPrompt.length} chars). Review it, then click Send to LLM.`;
   }

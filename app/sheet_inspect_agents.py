@@ -18,20 +18,20 @@ def _strip_llm_fences(text: str) -> str:
     return cleaned.strip()
 
 
-def _chat_zllama(
+def _chat_llm(
     *,
     user_prompt: str,
     system_prompt: str,
     env_path: str | Path | None = None,
     temperature: float = 0.0,
 ) -> str:
-    from sheet_render_spec import load_zllama_settings
+    from sheet_render_spec import load_llm_settings
 
-    settings = load_zllama_settings(env_path)
+    settings = load_llm_settings(env_path)
     try:
         from openai import OpenAI
     except ImportError as exc:
-        raise RuntimeError("Install the openai package to use ZLLAMA agents.") from exc
+        raise RuntimeError("Install the openai package to use LLM agents.") from exc
 
     client = OpenAI(api_key=settings["api_key"], base_url=settings["base_url"])
     response = client.chat.completions.create(
@@ -113,7 +113,7 @@ def interpret_view_directive(
         "You interpret user intent for Tableau-to-Streamlit chart views. "
         "Output only concise bullet directives that override ambiguous parser metadata."
     )
-    result = _chat_zllama(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
+    result = _chat_llm(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
     return result or text
 
 
@@ -151,7 +151,7 @@ def interpret_refine_directive(
         "You interpret chart refinement feedback for Streamlit render_sheet code. "
         "Output only concise change directives that take priority over workbook metadata."
     )
-    result = _chat_zllama(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
+    result = _chat_llm(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
     return result or text
 
 
@@ -266,5 +266,5 @@ def repair_code_from_preview_error(
         "You repair broken Streamlit render_sheet functions for embedded dashboard viewpoints. "
         "Fix the specific error while preserving user chart intent. Output only Python code."
     )
-    repaired = _chat_zllama(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
+    repaired = _chat_llm(user_prompt=user_prompt, system_prompt=system_prompt, env_path=env_path)
     return repaired or None

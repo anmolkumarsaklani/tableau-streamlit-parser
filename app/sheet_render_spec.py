@@ -2015,7 +2015,7 @@ def prepend_view_description_to_prompt(prompt: str, view_description: str | None
     ).strip()
 
 
-def generate_render_prompt_via_zllama(
+def generate_render_prompt_via_llm(
     *,
     enriched_spec: dict[str, Any],
     base_prompt: str,
@@ -2023,7 +2023,7 @@ def generate_render_prompt_via_zllama(
     priority_directive: str | None = None,
     env_path: str | Path | None = None,
 ) -> tuple[str, str, str | None]:
-    """Use ZLLAMA to synthesize a strict render prompt. Returns (prompt, source, warning)."""
+    """Use LLM to synthesize a strict render prompt. Returns (prompt, source, warning)."""
     strict_reference = build_strict_render_prompt(enriched_spec)
     local_fallback = prepend_view_description_to_prompt(strict_reference, view_description)
     directive = str(priority_directive or "").strip() or str(view_description or "").strip()
@@ -2077,7 +2077,7 @@ def generate_render_prompt_via_zllama(
     )
     try:
         generated = _strip_prompt_fences(
-            generate_sheet_code_via_zllama(
+            generate_sheet_code_via_llm(
                 user_prompt,
                 env_path=env_path,
                 system_prompt=system_prompt,
@@ -2158,37 +2158,37 @@ def save_sheet_render_package(
     return paths
 
 
-def load_zllama_settings(env_path: str | Path | None = None) -> dict[str, str]:
+def load_llm_settings(env_path: str | Path | None = None) -> dict[str, str]:
     from importlib import import_module
 
     datasets = import_module("1a_parse_datasets")
     path = Path(env_path) if env_path else datasets.get_default_env_path()
     datasets.TableauWorkbookParser.load_dotenv(path)
     settings = {
-        "api_key": os.environ.get("ZLLAMA_API_KEY", ""),
-        "base_url": os.environ.get("ZLLAMA_BASE_URL", ""),
-        "model_name": os.environ.get("ZLLAMA_MODEL_NAME", ""),
+        "api_key": os.environ.get("LLM_API_KEY", ""),
+        "base_url": os.environ.get("LLM_BASE_URL", ""),
+        "model_name": os.environ.get("LLM_MODEL_NAME", ""),
         "env_path": str(path),
     }
     missing = [key for key, value in settings.items() if key != "env_path" and not value]
     if missing:
-        raise RuntimeError(f"Missing ZLLAMA settings in {path}: {', '.join(missing)}")
+        raise RuntimeError(f"Missing LLM settings in {path}: {', '.join(missing)}")
     return settings
 
 
-def generate_sheet_code_via_zllama(
+def generate_sheet_code_via_llm(
     prompt: str,
     *,
     env_path: str | Path | None = None,
     system_prompt: str | None = None,
     temperature: float = 0.0,
 ) -> str:
-    """Call ZLLAMA-compatible OpenAI API to generate Streamlit sheet render code."""
-    settings = load_zllama_settings(env_path)
+    """Call OpenAI-compatible LLM API to generate Streamlit sheet render code."""
+    settings = load_llm_settings(env_path)
     try:
         from openai import OpenAI
     except ImportError as exc:
-        raise RuntimeError("Install the openai package to use ZLLAMA code generation.") from exc
+        raise RuntimeError("Install the openai package to use LLM code generation.") from exc
 
     client = OpenAI(api_key=settings["api_key"], base_url=settings["base_url"])
     response = client.chat.completions.create(
@@ -2220,7 +2220,7 @@ def generate_sheet_code_via_zllama(
     return str(response.choices[0].message.content or "").strip()
 
 
-def generate_workbook_sheet_codes_via_zllama(
+def generate_workbook_sheet_codes_via_llm(
     package: dict[str, Any],
     output_dir: str | Path,
     *,
@@ -2228,7 +2228,7 @@ def generate_workbook_sheet_codes_via_zllama(
     env_path: str | Path | None = None,
     sheet_names: list[str] | None = None,
 ) -> dict[str, str]:
-    """Generate code files for selected sheets using ZLLAMA."""
+    """Generate code files for selected sheets using LLM."""
     output_dir = Path(output_dir)
     code_dir = output_dir / f"{stem}_sheet_generated_code"
     code_dir.mkdir(parents=True, exist_ok=True)
@@ -2238,7 +2238,7 @@ def generate_workbook_sheet_codes_via_zllama(
         name = str(sheet.get("sheet_name") or "")
         if selected and name not in selected:
             continue
-        code = generate_sheet_code_via_zllama(str(sheet.get("render_prompt") or ""), env_path=env_path)
+        code = generate_sheet_code_via_llm(str(sheet.get("render_prompt") or ""), env_path=env_path)
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
         out_path = code_dir / f"{safe}.py"
         out_path.write_text(code, encoding="utf-8")

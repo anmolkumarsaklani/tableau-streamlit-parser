@@ -77,7 +77,7 @@ build_filter_group_index = _parse_worksheet_json.build_filter_group_index
 _sheet_render_spec = import_module("sheet_render_spec")
 build_workbook_sheet_render_package = _sheet_render_spec.build_workbook_sheet_render_package
 save_sheet_render_package = _sheet_render_spec.save_sheet_render_package
-generate_sheet_code_via_zllama = _sheet_render_spec.generate_sheet_code_via_zllama
+generate_sheet_code_via_llm = _sheet_render_spec.generate_sheet_code_via_llm
 run_dataset_extraction = _parse_datasets.run_dataset_extraction
 load_datasource_catalog = _parse_datasets.load_datasource_catalog
 get_datasource_from_catalog = _parse_datasets.get_datasource_from_catalog
@@ -3130,12 +3130,23 @@ def apply_pixel_calibration(
 
     annotate_text_layout_issues(calibrated_components)
 
+    size_w = int(_to_number(layout_tree["size"]["w"])) if layout_tree["size"]["w"] else None
+    size_h = int(_to_number(layout_tree["size"]["h"])) if layout_tree["size"]["h"] else None
+    if size_w is None or size_h is None:
+        # Automatic/range-sized dashboards have no fixed size in the XML:
+        # derive the canvas from the furthest calibrated component edge.
+        placed = [c for c in calibrated_components if c.get("actual_x") is not None]
+        if size_w is None and placed:
+            size_w = int(round(max(_to_number(c["actual_x"]) + _to_number(c["actual_w"]) for c in placed)))
+        if size_h is None and placed:
+            size_h = int(round(max(_to_number(c["actual_y"]) + _to_number(c["actual_h"]) for c in placed)))
+
     return {
         "dashboard_name": layout_tree["dashboard_name"],
         "dashboard_uuid": layout_tree.get("dashboard_uuid"),
         "dashboard_size_pixels": {
-            "w": int(_to_number(layout_tree["size"]["w"])) if layout_tree["size"]["w"] else None,
-            "h": int(_to_number(layout_tree["size"]["h"])) if layout_tree["size"]["h"] else None,
+            "w": size_w,
+            "h": size_h,
         },
         "calibration": factors,
         "components": calibrated_components,

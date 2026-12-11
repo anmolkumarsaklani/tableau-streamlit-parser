@@ -44,11 +44,11 @@ from sheet_inspect_service import (
     list_inspect_dashboards,
     load_accepted_registry,
     load_sheet_render_package,
-    refine_sheet_code_via_zllama,
+    refine_sheet_code_via_llm,
     reset_accepted_sheet_views,
     sheet_session_key,
 )
-from sheet_render_spec import generate_sheet_code_via_zllama
+from sheet_render_spec import generate_sheet_code_via_llm
 from status_log import begin_session, end_session, get_status_snapshot, log_status
 
 UI_DIR = APP_DIR / "calibration_ui"
@@ -831,7 +831,7 @@ def api_inspect_generate_prompt():
         )
         if sheet is None:
             return jsonify({"error": "Unknown sheet."}), 404
-        from sheet_render_spec import enrich_sheet_spec_for_inspect, generate_render_prompt_via_zllama
+        from sheet_render_spec import enrich_sheet_spec_for_inspect, generate_render_prompt_via_llm
 
         enriched = enrich_sheet_spec_for_inspect(
             sheet,
@@ -863,7 +863,7 @@ def api_inspect_generate_prompt():
             env_path=APP_DIR / ".env",
         )
 
-    prompt, source, warning = generate_render_prompt_via_zllama(
+    prompt, source, warning = generate_render_prompt_via_llm(
         enriched_spec=enriched,
         base_prompt=base_prompt,
         view_description=view_description or None,
@@ -929,7 +929,7 @@ def api_inspect_generate():
         cached_directive = str(session.get("user_directive") or "")
 
     from sheet_inspect_agents import build_priority_codegen_prompt, interpret_view_directive
-    from sheet_render_spec import enrich_sheet_spec_for_inspect, generate_sheet_code_via_zllama
+    from sheet_render_spec import enrich_sheet_spec_for_inspect, generate_sheet_code_via_llm
 
     user_directive = None
     if view_description.strip() and sheet:
@@ -974,7 +974,7 @@ def api_inspect_generate():
     )
 
     try:
-        code = generate_sheet_code_via_zllama(llm_prompt, env_path=APP_DIR / ".env")
+        code = generate_sheet_code_via_llm(llm_prompt, env_path=APP_DIR / ".env")
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
@@ -1097,7 +1097,7 @@ def api_inspect_refine():
         current_code = str(session.get("code") or payload.get("code") or "")
 
     try:
-        code, refine_directive = refine_sheet_code_via_zllama(
+        code, refine_directive = refine_sheet_code_via_llm(
             sheet_spec=enriched_spec,
             current_code=current_code,
             feedback=feedback,

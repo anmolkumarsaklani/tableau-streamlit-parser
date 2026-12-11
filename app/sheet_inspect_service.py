@@ -1393,7 +1393,7 @@ def execute_sheet_preview_with_repair(
     return result
 
 
-def refine_sheet_code_via_zllama(
+def refine_sheet_code_via_llm(
     *,
     sheet_spec: dict[str, Any],
     current_code: str,
@@ -1401,7 +1401,7 @@ def refine_sheet_code_via_zllama(
     env_path: str | Path | None = None,
 ) -> tuple[str, str | None]:
     from sheet_inspect_agents import build_priority_refine_prompt, interpret_refine_directive
-    from sheet_render_spec import STUDIO_RENDER_FUNCTION_CONTRACT, generate_sheet_code_via_zllama
+    from sheet_render_spec import STUDIO_RENDER_FUNCTION_CONTRACT, generate_sheet_code_via_llm
 
     compact_directive = interpret_refine_directive(
         feedback,
@@ -1415,7 +1415,7 @@ def refine_sheet_code_via_zllama(
         sheet_spec=sheet_spec,
         contract=STUDIO_RENDER_FUNCTION_CONTRACT,
     )
-    code = generate_sheet_code_via_zllama(prompt, env_path=env_path)
+    code = generate_sheet_code_via_llm(prompt, env_path=env_path)
     return code, compact_directive
 
 
